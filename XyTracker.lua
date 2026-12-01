@@ -174,6 +174,42 @@ function autoAnnounce_OnClick()
     XyTrackerOptions.AutoAnnounce = this:GetChecked() and true or false
 end
 
+function translateItems_OnClick()
+    XyTrackerOptions.translateItems = this:GetChecked() and true or false
+    XyTracker_UpdateList()
+    if RollMonitorFrame and RollMonitorFrame:IsVisible() then
+        RollMonitor_UpdateList()
+    end
+end
+
+-- Translate item names in an SR string to English using WoWTranslate's item database
+-- (when enabled). Preserves the underlying |Hitem:...|h link so tooltips and IDs work.
+function XyTracker_TranslateXyString(xy)
+    if not xy or xy == "" or xy == "---NOSR---" then return xy end
+    if not (XyTrackerOptions and XyTrackerOptions.translateItems) then return xy end
+    local enDB = WoWTranslate_ItemEN
+    local zhDB = WoWTranslate_ItemZH
+    if not enDB and not zhDB then return xy end
+
+    if string.find(xy, "|Hitem:") then
+        return string.gsub(xy, "(|Hitem:(%d+):[^|]*|h%[)([^%]]+)(%]|h)", function(prefix, idStr, name, suffix)
+            local enName = (enDB and enDB[tonumber(idStr)]) or (zhDB and zhDB[name])
+            if enName and enName ~= "" then
+                return prefix .. enName .. suffix
+            end
+            return prefix .. name .. suffix
+        end)
+    else
+        return string.gsub(xy, "%[([^%]]+)%]", function(name)
+            local enName = zhDB and zhDB[name]
+            if enName and enName ~= "" then
+                return "[" .. enName .. "]"
+            end
+            return "[" .. name .. "]"
+        end)
+    end
+end
+
 -- Load default DKP value into the input box
 function printDefaultDKP()
     getglobal("allDKPFrameTXT"):SetText(DefaultDKP);
@@ -313,6 +349,7 @@ local function XyTracker_InitDefaults()
     if XyTrackerOptions.rollTime == nil then XyTrackerOptions.rollTime = 60 end
     if XyTrackerOptions.autoMinDkp == nil then XyTrackerOptions.autoMinDkp = false end
     if XyTrackerOptions.autoClearOnLeave == nil then XyTrackerOptions.autoClearOnLeave = true end
+    if XyTrackerOptions.translateItems == nil then XyTrackerOptions.translateItems = false end
 
     if XyArray == nil then XyArray = {} end
     if DefaultDKP == nil then DefaultDKP = 4 end
@@ -515,7 +552,7 @@ function RollMonitor_UpdateList()
             local v = rollData[k]
             getglobal("RollFrameListButton" .. i .. "Name"):SetText(v["name"]);
             getglobal("RollFrameListButton" .. i .. "Class"):SetText(ClassDisplayName(v["class"]));
-            getglobal("RollFrameListButton" .. i .. "Xy"):SetText(v["xy"]);
+            getglobal("RollFrameListButton" .. i .. "Xy"):SetText(XyTracker_TranslateXyString(v["xy"]));
             getglobal("RollFrameListButton" .. i .. "DKP"):SetText(v["dkp"]);
             getglobal("RollFrameListButton" .. i .. "Roll"):SetText(v["roll"]);
             getglobal("RollFrameListButton" .. i):Show();
@@ -636,7 +673,7 @@ function XyTracker_UpdateList()
                     nameFS:SetTextColor(1, 0.82, 0)
                     classFS:SetTextColor(1, 1, 1)
                 end
-                getglobal("XyFrameListButton" .. i .. "Xy"):SetText(v["xy"]);
+                getglobal("XyFrameListButton" .. i .. "Xy"):SetText(XyTracker_TranslateXyString(v["xy"]));
                 getglobal("XyFrameListButton" .. i .. "DKP"):SetText(v["dkp"]);
                 if IsLeader then
                     getglobal("XyFrameListButton" .. i .. "AddDkp"):Show();
@@ -709,6 +746,9 @@ function XyTracker_ShowXyWindow()
     getglobal("blueModeButtons"):SetChecked(XyTrackerOptions.blueModeEnabled and 1 or 0);
     getglobal("purpleModeButtons"):SetChecked(XyTrackerOptions.purpleModeEnabled and 1 or 0);
     getglobal("clearOnLeaveButton"):SetChecked(XyTrackerOptions.autoClearOnLeave and 1 or 0);
+    if getglobal("translateItemsButton") then
+        getglobal("translateItemsButton"):SetChecked(XyTrackerOptions.translateItems and 1 or 0);
+    end
 
     if not playerDeclaration or playerDeclaration == "" then
         playerDeclaration = XyTrackerDeclaration or ""
@@ -832,6 +872,9 @@ function XyTracker_OnEvent(event)
         getglobal("blueModeButtons"):SetChecked(XyTrackerOptions.blueModeEnabled and 1 or 0)
         getglobal("purpleModeButtons"):SetChecked(XyTrackerOptions.purpleModeEnabled and 1 or 0)
         getglobal("clearOnLeaveButton"):SetChecked(XyTrackerOptions.autoClearOnLeave and 1 or 0)
+        if getglobal("translateItemsButton") then
+            getglobal("translateItemsButton"):SetChecked(XyTrackerOptions.translateItems and 1 or 0)
+        end
         return
     end
 
@@ -1115,7 +1158,9 @@ function receiveXySync(msg, sender)
     end
 
     -- Player data packets
+    local matchedPacket = false
     for p, c, x, s in string.gfind(msg, "p=(.+),c=(.+),x=(.+),s=(.+)") do
+        matchedPacket = true
         local found = false
         for i = 1, getn(XyArray) do
             if XyArray[i]["name"] == p then
@@ -1143,6 +1188,48 @@ function receiveXySync(msg, sender)
             end
         end
         XyTracker_ScheduleListUpdate()
+    end
+
+    -- Fallback for truncated >254-byte XY_SYNC packets from older/other clients (missing ",s=<dkp>")
+    if not matchedPacket then
+        local _, _, p, c, x = string.find(msg, "^p=([^,]+),c=([^,]+),x=(.+)$")
+        if p and c and x then
+            local cleanX = ""
+            if string.find(x, "|Hitem:") then
+                for link in string.gfind(x, "|c%x+|Hitem:.-|h%[.-%]|h|r") do
+                    cleanX = cleanX .. link
+                end
+            elseif x ~= "---NOSR---" then
+                cleanX = x
+            end
+            local found = false
+            for i = 1, getn(XyArray) do
+                if XyArray[i]["name"] == p then
+                    found             = true
+                    XyArray[i]["class"] = c
+                    XyArray[i]["xy"]    = cleanX
+                    XyArray[i]["dkp"]   = tonumber(XyArray[i]["dkp"]) or defDkp
+                    break
+                end
+            end
+            if not found then
+                table.insert(XyArray, {
+                    name  = p,
+                    class = c,
+                    xy    = cleanX,
+                    dkp   = defDkp
+                })
+            end
+            if cleanX ~= "" and C_Item and C_Item.IsItemDataCachedByID and C_Item.RequestLoadItemDataByID then
+                for itemIDStr in string.gfind(cleanX, "|Hitem:(%d+):") do
+                    local itemID = tonumber(itemIDStr)
+                    if itemID and not C_Item.IsItemDataCachedByID(itemID) then
+                        C_Item.RequestLoadItemDataByID(itemID)
+                    end
+                end
+            end
+            XyTracker_ScheduleListUpdate()
+        end
     end
 end
 
@@ -1423,7 +1510,7 @@ function XyTracker_OnExportButtonClick()
 
     local csvText = ""
     for i = 1, getn(displayArray) do
-        local xy = displayArray[i]["xy"] or ""
+        local xy = XyTracker_TranslateXyString(displayArray[i]["xy"] or "")
         local dkp = displayArray[i]["dkp"] or defDkp
         csvText = csvText .. ClassDisplayName(displayArray[i]["class"]) .. "-" .. displayArray[i]["name"] .. "-" .. xy .. "-remaining:[" .. dkp .. "]dkp\n"
     end

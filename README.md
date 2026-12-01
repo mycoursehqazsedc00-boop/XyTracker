@@ -32,7 +32,8 @@ cleanly to stock WoW 1.12 behavior when absent:
 - **Roll Monitor:** Tracks `/roll` (1-100) on both enUS and zhCN clients with live countdown on the window title, scrollable list (`FauxScrollFrame`), automatic end-of-timer winner announcement, and optional UnitXP SP3 taskbar flash.
 - **Wish broadcast, scrollable CSV export & multiline Raid Declaration:** Broadcast sorted SR entries to raid chat, export the raid list inside a scrollable window (`XyExportScrollFrame`), and write/announce multiline raid rules line-by-line to Raid Warning.
 - **Movable Minimap button:** Left-click to toggle the window; Right-drag to reposition around the minimap (saved in `XyTrackerOptions.minimapAngle`).
-- **Auto-refresh on raid join/leave:** Driven by `RAID_ROSTER_UPDATE` (locale-independent) so stale data from previous raids is cleared and fresh data is requested automatically.
+- **English item name translation (`EN Items` checkbox):** Optional integration with `WoWTranslate` (`WoWTranslate_ItemEN` / `WoWTranslate_ItemZH`) to translate non-English SR item names into English across the SR list, Roll Monitor, and CSV export while keeping the underlying `itemID` and sync data intact.
+- **Auto-refresh on raid join/leave:** Driven by `RAID_ROSTER_UPDATE` (locale-independent) so stale data from previous raids is cleared and fresh data is requested automatically. Includes resilient parsing for truncated `>254`-byte `XY_SYNC` packets from older/other clients.
 
 ## What Was Added / Improved
 
@@ -66,6 +67,7 @@ cleanly to stock WoW 1.12 behavior when absent:
 | `Green / Blue / Purple only` | checkboxes | Item qualities eligible for auto-announce and auto-deduct (orange always qualifies) |
 | `Auto Deduct` | checkbox | Auto-deduct DKP from the winner on loot |
 | `Clear on Leave` | checkbox | Prompt to clear SR data when leaving a raid |
+| `EN Items` | checkbox | Translate SR item names to English using `WoWTranslate` (`WoWTranslate_ItemEN` / `WoWTranslate_ItemZH`) if installed |
 
 ## Compatibility Notes
 

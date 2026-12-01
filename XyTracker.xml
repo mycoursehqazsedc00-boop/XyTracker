@@ -907,6 +907,16 @@
                         </Anchor>
                     </Anchors>
                 </FontString>
+                <!-- Translate item names to English (via WoWTranslate DB) -->
+                <FontString name="translateItemsTitle" inherits="GameFontNormalSmall" text="EN Items" justifyH="LEFT" justifyV="TOP">
+                    <Anchors>
+                        <Anchor point="BOTTOMLEFT">
+                            <Offset>
+                                <AbsDimension x="28" y="30"/>
+                            </Offset>
+                        </Anchor>
+                    </Anchors>
+                </FontString>
             </Layer>
         </Layers>
         <Frames>
@@ -1130,6 +1140,27 @@
                 <Scripts>
                     <OnClick>
                         autoClearOnLeave_OnClick();
+                    </OnClick>
+                </Scripts>
+            </CheckButton>
+            <!-- Translate items to English checkbox -->
+            <CheckButton name="translateItemsButton" inherits="OptionsCheckButtonTemplate">
+                <HitRectInsets>
+                    <AbsInset left="0" right="0" top="0" bottom="0"/>
+                </HitRectInsets>
+                <Anchors>
+                    <Anchor point="RIGHT" relativePoint="LEFT" relativeTo="translateItemsTitle">
+                        <Offset>
+                            <AbsDimension x="-2" y="0"/>
+                        </Offset>
+                    </Anchor>
+                </Anchors>
+                <Size>
+                    <AbsDimension x="16" y="16"/>
+                </Size>
+                <Scripts>
+                    <OnClick>
+                        translateItems_OnClick();
                     </OnClick>
                 </Scripts>
             </CheckButton>
