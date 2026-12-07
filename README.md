@@ -13,8 +13,8 @@ All integrations are feature-detected at runtime and fall back cleanly to stock 
 | Mod / Addon | Feature | Vanilla-only behavior | With Mod / Addon |
 |---|---|---|---|
 | **[ClassicAPI](https://github.com/brues-code/ClassicAPI)** | Hover tooltips, inline icons & sync warmup | `GameTooltip:SetHyperlink(...)`, text-only item links, name-based tooltip lookup | `GameTooltip:SetItemByID(itemID)` + `C_Item.IsItemDataCachedByID` / `RequestLoadItemDataByID` + `ITEM_DATA_LOAD_RESULT` live refresh, inline `\|T<icon>:14:14\|t` icons (`C_Item.GetItemIconByID`), and exact `GameTooltip:GetItem()` `itemID` matching |
-| **UnitXP SP3** | Taskbar flash notifications | No OS taskbar flash | Calls `UnitXP("notify", "taskbarIcon")` when the leader starts SR (`XY_START`) or when `RollMonitor` finishes |
-| **[WoWTranslate](https://github.com/sanjaygbhat/wow-translate)** (Hub v3 fork) | `EN Items` translation | Shows raw client-locale item names | Calls `WoWTranslate_TranslateItemLinks` (`ItemEN`-first so `zhCN` clients still resolve EN names, plus `ItemZH` and `Glossary` abbreviations like `龙牙`/`奈泪`, including mixed link + text SRs) across the SR list, Roll Monitor, tooltips, `XyQuery`, and CSV export |
+| **[UnitXP SP3](https://codeberg.org/konaka/UnitXP_SP3)** | Taskbar flash notifications | No OS taskbar flash | Calls `UnitXP("notify", "taskbarIcon")` when the leader starts SR (`XY_START`) or when `RollMonitor` finishes |
+| **[WoWTranslate](https://github.com/mycoursehqazsedc00-boop/WoWTranslate)** (Hub v3 fork) | `EN Items` translation | Shows raw client-locale item names | Calls `WoWTranslate_TranslateItemLinks` (`ItemEN`-first so `zhCN` clients still resolve EN names, plus `ItemZH` and `Glossary` abbreviations like `龙牙`/`奈泪`, including mixed link + text SRs) across the SR list, Roll Monitor, tooltips, `XyQuery`, and CSV export |
 
 No other client DLL mods (SuperWoW, Nampower, VanillaHelpers, WeirdUtils) are called by this addon.
 
