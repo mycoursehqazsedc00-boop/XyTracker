@@ -291,23 +291,93 @@ local function XyAddInlineItemIcon(fullLink, idStr)
     return fullLink
 end
 
--- Translate item names in an SR string to English using WoWTranslate Hub v3
--- (when enabled). Preserves the underlying |Hitem:...|h link so tooltips and IDs work.
+-- Bounded session cache + in-flight tracker for async white-text SR translations via WoWTranslate Hub v3
+local xyTextTransCache = {}
+local xyTextTransCount = 0
+local xyTextInFlight   = {}
+local XY_TEXT_CACHE_MAX = 200
+local _strbyte = string.byte
+
+local function HasNonAsciiOutsideLinks(str)
+    if not str or str == "" then return false end
+    local clean = str
+    if strfind(clean, "|H", 1, true) then
+        clean = strgsub(clean, "|c%x%x%x%x%x%x%x%x|H[^|]+|h%[.-%]|h|r", "")
+        clean = strgsub(clean, "|H[^|]+|h%[.-%]|h", "")
+    end
+    local n = strlen(clean)
+    for i = 1, n do
+        if _strbyte(clean, i) >= 128 then
+            return true
+        end
+    end
+    return false
+end
+
+local function SetXyTextCache(raw, translated)
+    if xyTextTransCache[raw] == nil then
+        if xyTextTransCount >= XY_TEXT_CACHE_MAX then
+            xyTextTransCache = {}
+            xyTextTransCount = 0
+        end
+        xyTextTransCount = xyTextTransCount + 1
+    end
+    xyTextTransCache[raw] = translated
+end
+
+-- Translate item links AND plain white-text SRs to English using WoWTranslate Hub v3
+-- (when enabled). Preserves underlying |Hitem:...|h links so tooltips and IDs work,
+-- and asynchronously translates white-text CJK SRs that are not in ItemZH/Glossary.
 function XyTracker_TranslateXyString(xy)
     if not xy or xy == "" or xy == "---NOSR---" then return xy end
     if not (XyTrackerOptions and XyTrackerOptions.translateItems) then return xy end
 
-    -- Hub v3 fast-path: handles WDB cache + ItemEN + ItemZH + Glossary abbreviations (e.g. 龙牙/奈泪)
+    local cached = xyTextTransCache[xy]
+    if cached then return cached end
+
+    local out = xy
+    -- 1. Hub v3 sync pass: ItemEN (links) + ItemZH + Glossary abbreviations (e.g. 龙牙/奈泪)
     if type(WoWTranslate_TranslateItemLinks) == "function" then
-        return WoWTranslate_TranslateItemLinks(xy, "en")
+        out = WoWTranslate_TranslateItemLinks(xy, "en")
+    elseif WoWTranslate_ItemEN or WoWTranslate_ItemZH then
+        if strfind(xy, "|Hitem:", 1, true) then
+            out = strgsub(xy, "(|Hitem:(%d+):[^|]*|h%[)([^%]]+)(%]|h)", XyReplaceItemLinkFallback)
+        else
+            out = strgsub(xy, "%[([^%]]+)%]", XyReplacePlainBracketFallback)
+        end
     end
 
-    if not WoWTranslate_ItemEN and not WoWTranslate_ItemZH then return xy end
-    if strfind(xy, "|Hitem:", 1, true) then
-        return (strgsub(xy, "(|Hitem:(%d+):[^|]*|h%[)([^%]]+)(%]|h)", XyReplaceItemLinkFallback))
-    else
-        return (strgsub(xy, "%[([^%]]+)%]", XyReplacePlainBracketFallback))
+    -- 2. Async Hub v3 fallback for white-text CJK SRs not covered by ItemZH / Glossary
+    if HasNonAsciiOutsideLinks(out) and type(WoWTranslate_ResolveOrQueue) == "function" then
+        local _, _, innerBracket = strfind(out, "^%[(.-)%]$")
+        local queryText = (innerBracket and innerBracket ~= "" and not strfind(innerBracket, "[", 1, true)) and innerBracket or out
+        local wrapBrackets = (queryText ~= out)
+
+        if not xyTextInFlight[xy] then
+            local rawKey = xy
+            local syncText, status = WoWTranslate_ResolveOrQueue(queryText, function(translated)
+                xyTextInFlight[rawKey] = nil
+                if translated and translated ~= "" then
+                    local finalText = wrapBrackets and ("[" .. translated .. "]") or translated
+                    SetXyTextCache(rawKey, finalText)
+                    XyTracker_ScheduleListUpdate()
+                    if RollMonitorFrame and RollMonitorFrame:IsVisible() then
+                        RollMonitor_UpdateList()
+                    end
+                end
+            end, "LOW")
+
+            if syncText and syncText ~= "" then
+                local finalText = wrapBrackets and ("[" .. syncText .. "]") or syncText
+                SetXyTextCache(rawKey, finalText)
+                return finalText
+            elseif status == "queued" or status == "dedup_attached" then
+                xyTextInFlight[rawKey] = true
+            end
+        end
     end
+
+    return out
 end
 
 -- Format SR string for UI display (optional EN translation + ClassicAPI inline item icons)
@@ -1852,7 +1922,7 @@ function XyTracker_RowOnEnter(self)
 
     if shownFirst then
         GameTooltip:Show()
-    elseif string.find(xy, "%[(.-)%]") then
+    elseif xy ~= "" then
         GameTooltip:SetText("SR (Text): " .. xy, 1, 1, 1)
         GameTooltip:Show()
     end
