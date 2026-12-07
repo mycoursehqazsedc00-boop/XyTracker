@@ -1,6 +1,84 @@
 -- Place at top of file
 local HAS_XP3 = false
 
+-- Localized Lua 5.0 stdlib & WoW APIs for hot-path performance
+local strfind   = string.find
+local strgfind  = string.gfind
+local strgsub   = string.gsub
+local strsub    = string.sub
+local strlen    = string.len
+local strlower  = string.lower
+local strupper  = string.upper
+local strfmt    = string.format
+local tinsert   = table.insert
+local tconcat   = table.concat
+local tgetn     = table.getn
+local mceil     = math.ceil
+local _getglobal = getglobal
+local _tonumber  = tonumber
+local _tostring  = tostring
+local _GetTime   = GetTime
+local _GetRaidRosterInfo = GetRaidRosterInfo
+
+-- Event-driven O(1) lookup indices (separated so 40-packet XY_SYNC never causes O(N^2) rebuilds)
+local xyByPlayer      = {}
+local xyByItemId      = {}
+local xyPlayerDirty   = true
+local xyItemIdDirty   = true
+
+local function XyTracker_MarkIndexDirty()
+    xyPlayerDirty = true
+    xyItemIdDirty = true
+end
+
+local function XyTracker_MarkItemIdDirty()
+    xyItemIdDirty = true
+end
+
+local function XyTracker_EnsurePlayerIndex()
+    if not xyPlayerDirty then return end
+    xyPlayerDirty = false
+    xyByPlayer = {}
+    if not XyArray then return end
+    local n = tgetn(XyArray)
+    for i = 1, n do
+        local info = XyArray[i]
+        if info and info["name"] then
+            xyByPlayer[info["name"]] = info
+        end
+    end
+end
+
+local function XyTracker_EnsureIndex()
+    XyTracker_EnsurePlayerIndex()
+    if not xyItemIdDirty then return end
+    xyItemIdDirty = false
+    xyByItemId = {}
+    if not XyArray then return end
+    local n = tgetn(XyArray)
+    for i = 1, n do
+        local info = XyArray[i]
+        if info and info["name"] then
+            local xy = info["xy"]
+            if xy and xy ~= "" and xy ~= "---NOSR---" and strfind(xy, "|Hitem:", 1, true) then
+                local seenIds = nil
+                for srID in strgfind(xy, "|Hitem:(%d+):") do
+                    if not seenIds or not seenIds[srID] then
+                        if not seenIds then seenIds = {} end
+                        seenIds[srID] = true
+                        local list = xyByItemId[srID]
+                        if not list then
+                            list = {}
+                            xyByItemId[srID] = list
+                        end
+                        tinsert(list, info)
+                    end
+                end
+            end
+        end
+    end
+end
+
 function XyTracker_NotifyTaskbar()
     if HAS_XP3 then
         pcall(UnitXP, "notify", "taskbarIcon")
@@ -182,32 +260,64 @@ function translateItems_OnClick()
     end
 end
 
--- Translate item names in an SR string to English using WoWTranslate's item database
+-- Hoisted replacement helpers (zero per-row closure allocations)
+local function XyReplaceItemLinkFallback(prefix, idStr, name, suffix)
+    local enDB = WoWTranslate_ItemEN
+    local zhDB = WoWTranslate_ItemZH
+    local idNum = _tonumber(idStr)
+    local enName = (WoWTranslate_GetItemName and idNum and WoWTranslate_GetItemName(idNum))
+        or (enDB and idNum and enDB[idNum])
+        or (zhDB and zhDB[name])
+    if enName and enName ~= "" then
+        return prefix .. enName .. suffix
+    end
+    return prefix .. name .. suffix
+end
+
+local function XyReplacePlainBracketFallback(name)
+    local zhDB = WoWTranslate_ItemZH
+    local enName = zhDB and zhDB[name]
+    if enName and enName ~= "" then
+        return "[" .. enName .. "]"
+    end
+    return "[" .. name .. "]"
+end
+
+local function XyAddInlineItemIcon(fullLink, idStr)
+    local icon = C_Item.GetItemIconByID(_tonumber(idStr))
+    if icon and icon ~= "" then
+        return "|T" .. icon .. ":14:14|t" .. fullLink
+    end
+    return fullLink
+end
+
+-- Translate item names in an SR string to English using WoWTranslate Hub v3
 -- (when enabled). Preserves the underlying |Hitem:...|h link so tooltips and IDs work.
 function XyTracker_TranslateXyString(xy)
     if not xy or xy == "" or xy == "---NOSR---" then return xy end
     if not (XyTrackerOptions and XyTrackerOptions.translateItems) then return xy end
-    local enDB = WoWTranslate_ItemEN
-    local zhDB = WoWTranslate_ItemZH
-    if not enDB and not zhDB then return xy end
 
-    if string.find(xy, "|Hitem:") then
-        return string.gsub(xy, "(|Hitem:(%d+):[^|]*|h%[)([^%]]+)(%]|h)", function(prefix, idStr, name, suffix)
-            local enName = (enDB and enDB[tonumber(idStr)]) or (zhDB and zhDB[name])
-            if enName and enName ~= "" then
-                return prefix .. enName .. suffix
-            end
-            return prefix .. name .. suffix
-        end)
-    else
-        return string.gsub(xy, "%[([^%]]+)%]", function(name)
-            local enName = zhDB and zhDB[name]
-            if enName and enName ~= "" then
-                return "[" .. enName .. "]"
-            end
-            return "[" .. name .. "]"
-        end)
+    -- Hub v3 fast-path: handles WDB cache + ItemEN + ItemZH + Glossary abbreviations (e.g. 龙牙/奈泪)
+    if type(WoWTranslate_TranslateItemLinks) == "function" then
+        return WoWTranslate_TranslateItemLinks(xy, "en")
     end
+
+    if not WoWTranslate_ItemEN and not WoWTranslate_ItemZH then return xy end
+    if strfind(xy, "|Hitem:", 1, true) then
+        return (strgsub(xy, "(|Hitem:(%d+):[^|]*|h%[)([^%]]+)(%]|h)", XyReplaceItemLinkFallback))
+    else
+        return (strgsub(xy, "%[([^%]]+)%]", XyReplacePlainBracketFallback))
+    end
+end
+
+-- Format SR string for UI display (optional EN translation + ClassicAPI inline item icons)
+function XyTracker_FormatDisplayXy(xy)
+    local text = XyTracker_TranslateXyString(xy)
+    if not text or text == "" or text == "---NOSR---" then return text end
+    if CLASSIC_API_VERSION and C_Item and C_Item.GetItemIconByID and strfind(text, "|Hitem:", 1, true) then
+        text = strgsub(text, "(|c%x+|Hitem:(%d+):.-|h%[.-%]|h|r)", XyAddInlineItemIcon)
+    end
+    return text
 end
 
 -- Load default DKP value into the input box
@@ -246,71 +356,84 @@ function safeCleanString(str)
     return s
 end
 
--- Mark a specific item as completed in a player's SR string
-function MarkItemAsCompleted(originalWish, completedItemName)
-    if not originalWish or not completedItemName or
-       type(originalWish) ~= "string" or type(completedItemName) ~= "string" then
+-- Mark a specific item as completed in a player's SR string (itemID-first for mixed EN/CN raids)
+function MarkItemAsCompleted(originalWish, completedItemName, completedItemId)
+    if not originalWish or type(originalWish) ~= "string" then
+        return originalWish
+    end
+    local completedIdStr = completedItemId and _tostring(completedItemId) or nil
+    local cleanedCompleted = (completedItemName and type(completedItemName) == "string") and safeCleanString(completedItemName) or ""
+    if not completedIdStr and cleanedCompleted == "" then
         return originalWish
     end
 
-    local cleanedCompleted = safeCleanString(completedItemName)
-    local foundMatch       = false
-    local remainingItems   = {}
+    local foundMatch     = false
+    local remainingItems = {}
 
     -- Handle item link format: |Hitem:...|h[Name]|h
-    if string.find(originalWish, "|Hitem:") then
+    if strfind(originalWish, "|Hitem:", 1, true) then
         local linkPattern = "|c%x%x%x%x%x%x%x%x|Hitem:.-|h%[.-%]|h|r"
         local namePattern = "|h%[(.-)%]|h"
         local startPos    = 1
 
         while true do
-            local s, e = string.find(originalWish, linkPattern, startPos)
+            local s, e = strfind(originalWish, linkPattern, startPos)
             if not s then
-                s, e = string.find(originalWish, "|Hitem:.-|h%[.-%]|h", startPos)
+                s, e = strfind(originalWish, "|Hitem:.-|h%[.-%]|h", startPos)
                 if not s then break end
             end
-            local link     = string.sub(originalWish, s, e)
-            local _, _, itemName = string.find(link, namePattern)
-            if itemName then
-                local cleanName = safeCleanString(itemName)
-                if cleanName == cleanedCompleted or
-                   string.find(cleanName, cleanedCompleted, 1, true) or
-                   string.find(cleanedCompleted, cleanName, 1, true) then
-                    foundMatch = true
-                else
-                    table.insert(remainingItems, link)
+            local link = strsub(originalWish, s, e)
+            local isMatch = false
+            if completedIdStr then
+                local _, _, linkId = strfind(link, "|Hitem:(%d+):")
+                if linkId and linkId == completedIdStr then
+                    isMatch = true
                 end
+            end
+            if not isMatch and cleanedCompleted ~= "" then
+                local _, _, itemName = strfind(link, namePattern)
+                if itemName then
+                    local cleanName = safeCleanString(itemName)
+                    if cleanName == cleanedCompleted or
+                       strfind(cleanName, cleanedCompleted, 1, true) or
+                       strfind(cleanedCompleted, cleanName, 1, true) then
+                        isMatch = true
+                    end
+                end
+            end
+            if isMatch then
+                foundMatch = true
             else
-                table.insert(remainingItems, link)
+                tinsert(remainingItems, link)
             end
             startPos = e + 1
         end
 
         if foundMatch then
-            if table.getn(remainingItems) > 0 then
-                return "|cFF00FFFFPartial SR Done|r" .. table.concat(remainingItems)
+            if tgetn(remainingItems) > 0 then
+                return "|cFF00FFFFPartial SR Done|r" .. tconcat(remainingItems)
             else
                 return "|cFF00FFFFAll SR Done|r"
             end
         end
-    else
+    elseif cleanedCompleted ~= "" then
         -- Handle plain [Item1][Item2] format
-        if string.find(originalWish, "%[(.-)%]") then
-            for item in string.gfind(originalWish, "%[(.-)%]") do
+        if strfind(originalWish, "%[(.-)%]") then
+            for item in strgfind(originalWish, "%[(.-)%]") do
                 if item and item ~= "" then
                     local cleanName = safeCleanString(item)
                     if cleanName == cleanedCompleted or
-                       string.find(cleanName, cleanedCompleted, 1, true) or
-                       string.find(cleanedCompleted, cleanName, 1, true) then
+                       strfind(cleanName, cleanedCompleted, 1, true) or
+                       strfind(cleanedCompleted, cleanName, 1, true) then
                         foundMatch = true
                     else
-                        table.insert(remainingItems, "[" .. item .. "]")
+                        tinsert(remainingItems, "[" .. item .. "]")
                     end
                 end
             end
             if foundMatch then
-                if table.getn(remainingItems) > 0 then
-                    return "|cFF00FFFFPartial SR Done|r" .. table.concat(remainingItems)
+                if tgetn(remainingItems) > 0 then
+                    return "|cFF00FFFFPartial SR Done|r" .. tconcat(remainingItems)
                 else
                     return "|cFF00FFFFAll SR Done|r"
                 end
@@ -366,35 +489,47 @@ end
 
 local pendingListUpdate = false
 local listUpdateElapsed = 0
+local lastRollDisplaySec = -1
+local cachedRollFrame = nil
+local cachedRollTitle = nil
+
+local function XyTracker_OnUpdateHandler()
+    local elapsed = arg1 or 0
+    if isRolling and rollEndTime then
+        local rem = rollEndTime - _GetTime()
+        if rem <= 0 then
+            lastRollDisplaySec = -1
+            RollEnd()
+        else
+            local sec = mceil(rem)
+            if sec ~= lastRollDisplaySec then
+                lastRollDisplaySec = sec
+                if not cachedRollFrame then cachedRollFrame = _getglobal("RollMonitorFrame") end
+                if not cachedRollTitle then cachedRollTitle = _getglobal("RollMonitorFrameTitle") end
+                if cachedRollFrame and cachedRollFrame:IsVisible() and cachedRollTitle then
+                    cachedRollTitle:SetText("Roll Monitor: " .. (curItem or "Item") .. " (" .. sec .. "s)")
+                end
+            end
+        end
+    else
+        lastRollDisplaySec = -1
+    end
+    if pendingListUpdate then
+        listUpdateElapsed = listUpdateElapsed + elapsed
+        if listUpdateElapsed >= 0.15 then
+            pendingListUpdate = false
+            listUpdateElapsed = 0
+            XyTracker_UpdateList()
+        end
+    end
+    if not isRolling and not pendingListUpdate then
+        this:SetScript("OnUpdate", nil)
+    end
+end
 
 function XyTracker_EnsureOnUpdate()
     if XyTrackerFrame and not XyTrackerFrame:GetScript("OnUpdate") then
-        XyTrackerFrame:SetScript("OnUpdate", function()
-            local elapsed = arg1 or 0
-            if isRolling and rollEndTime then
-                local rem = rollEndTime - GetTime()
-                if rem <= 0 then
-                    RollEnd()
-                else
-                    local rFrame = getglobal("RollMonitorFrame")
-                    local rTitle = getglobal("RollMonitorFrameTitle")
-                    if rFrame and rFrame:IsVisible() and rTitle then
-                        rTitle:SetText("Roll Monitor: " .. (curItem or "Item") .. " (" .. math.ceil(rem) .. "s)")
-                    end
-                end
-            end
-            if pendingListUpdate then
-                listUpdateElapsed = listUpdateElapsed + elapsed
-                if listUpdateElapsed >= 0.1 then
-                    pendingListUpdate = false
-                    listUpdateElapsed = 0
-                    XyTracker_UpdateList()
-                end
-            end
-            if not isRolling and not pendingListUpdate then
-                this:SetScript("OnUpdate", nil)
-            end
-        end)
+        XyTrackerFrame:SetScript("OnUpdate", XyTracker_OnUpdateHandler)
     end
 end
 
@@ -506,19 +641,15 @@ function ple_unitpopup1()
     PlaySound("UChatScrollButton");
 end
 
--- Get or create the SR record for a player
+-- Get or create the SR record for a player (O(1) via xyByPlayer)
 function getXyInfo(name)
     if not name or name == "" then return nil end
     local defDkp = DefaultDKP or 4
-    local n = getn(XyArray)
-    if n > 0 then
-        for i = 1, n do
-            local info = XyArray[i]
-            if info["name"] == name then
-                info["dkp"] = tonumber(info["dkp"]) or defDkp
-                return info
-            end
-        end
+    XyTracker_EnsureIndex()
+    local existing = xyByPlayer[name]
+    if existing then
+        existing["dkp"] = _tonumber(existing["dkp"]) or defDkp
+        return existing
     end
     -- New raid member: create record
     local totalMembers = GetNumRaidMembers()
@@ -527,9 +658,10 @@ function getXyInfo(name)
             local player, rank, subgroup, level, class, fileName = GetRaidRosterInfo(i);
             if name == player then
                 local info = { name = name, class = fileName or class, xy = "---NOSR---", dkp = defDkp }
-                table.insert(XyArray, info)
+                tinsert(XyArray, info)
+                xyByPlayer[name] = info
                 NoXyList = NoXyList .. name .. " "
-                return info;
+                return info
             end
         end
     end
@@ -552,7 +684,7 @@ function RollMonitor_UpdateList()
             local v = rollData[k]
             getglobal("RollFrameListButton" .. i .. "Name"):SetText(v["name"]);
             getglobal("RollFrameListButton" .. i .. "Class"):SetText(ClassDisplayName(v["class"]));
-            getglobal("RollFrameListButton" .. i .. "Xy"):SetText(XyTracker_TranslateXyString(v["xy"]));
+            getglobal("RollFrameListButton" .. i .. "Xy"):SetText(XyTracker_FormatDisplayXy(v["xy"]));
             getglobal("RollFrameListButton" .. i .. "DKP"):SetText(v["dkp"]);
             getglobal("RollFrameListButton" .. i .. "Roll"):SetText(v["roll"]);
             getglobal("RollFrameListButton" .. i):Show();
@@ -576,9 +708,30 @@ local CLASS_RGB = {
     HUNTER  = { 0.67, 0.83, 0.45 },
 }
 
--- Rebuild and display the SR list
+-- Cached row widget references (eliminates 144 getglobal + string concats per redraw)
+local rowWidgetsCache = nil
+local function GetRowWidgets()
+    if rowWidgetsCache then return rowWidgetsCache end
+    rowWidgetsCache = {}
+    for i = 1, 18 do
+        local prefix = "XyFrameListButton" .. i
+        rowWidgetsCache[i] = {
+            btn      = _getglobal(prefix),
+            nameFS   = _getglobal(prefix .. "Name"),
+            classFS  = _getglobal(prefix .. "Class"),
+            xyFS     = _getglobal(prefix .. "Xy"),
+            dkpFS    = _getglobal(prefix .. "DKP"),
+            addBtn   = _getglobal(prefix .. "AddDkp"),
+            minusBtn = _getglobal(prefix .. "MinusDkp"),
+        }
+    end
+    return rowWidgetsCache
+end
+
+-- Rebuild and display the SR list (single GetRaidRosterInfo pass + cached widgets + table.concat)
 function XyTracker_UpdateList()
-    NoXyList = ""
+    local noXyParts = {}
+    local noXyCount = 0
     Xys      = 0
     local totalMembers       = GetNumRaidMembers()
     local inRaid             = (totalMembers and totalMembers > 0)
@@ -586,54 +739,42 @@ function XyTracker_UpdateList()
     local currentRaidMembers = {}
 
     if inRaid then
+        XyTracker_EnsureIndex()
         for i = 1, totalMembers do
-            local rname = GetRaidRosterInfo(i)
-            if rname then
-                currentRaidMembers[rname] = true
-            end
-        end
-
-        -- Build name-to-index map for fast lookups
-        local nameToIndex = {}
-        for i = 1, getn(XyArray) do nameToIndex[XyArray[i]["name"]] = i end
-
-        for i = 1, totalMembers do
-            local name, rank, subgroup, level, class, fileName = GetRaidRosterInfo(i);
-
+            local name, rank, subgroup, level, class, fileName = _GetRaidRosterInfo(i)
             if name then
+                currentRaidMembers[name] = true
                 local classToken = fileName or class
-                local info
-
-                if nameToIndex[name] then
-                    info = XyArray[nameToIndex[name]]
+                local info = xyByPlayer[name]
+                if info then
                     info["class"] = classToken
-                    info["dkp"] = tonumber(info["dkp"]) or defDkp
+                    info["dkp"] = _tonumber(info["dkp"]) or defDkp
                 else
                     info = { name = name, class = classToken, xy = "---NOSR---", dkp = defDkp }
-                    table.insert(XyArray, info)
-                    nameToIndex[name] = getn(XyArray)
+                    tinsert(XyArray, info)
+                    xyByPlayer[name] = info
                 end
 
-                if info then
-                    if IsLeader and NewDKP then info["dkp"] = defDkp end
-                    if info["xy"] and info["xy"] ~= "---NOSR---" and info["xy"] ~= "" then
-                        Xys = Xys + 1
-                    else
-                        NoXyList = NoXyList .. name .. " "
-                    end
+                if IsLeader and NewDKP then info["dkp"] = defDkp end
+                if info["xy"] and info["xy"] ~= "---NOSR---" and info["xy"] ~= "" then
+                    Xys = Xys + 1
+                else
+                    noXyCount = noXyCount + 1
+                    noXyParts[noXyCount] = name
                 end
             end
         end
 
         if IsLeader then NewDKP = false end
     end
+    NoXyList = (noXyCount > 0) and (tconcat(noXyParts, " ") .. " ") or ""
 
     -- Status text
     if inRaid then
         XyTrackerFrameStatusText:SetText(
             XyTracker_If(Xys == totalMembers,
                 "All members have SR",
-                string.format("%d without SR", totalMembers - Xys)))
+                strfmt("%d without SR", totalMembers - Xys)))
     else
         XyTrackerFrameStatusText:SetText("Not in a raid group")
     end
@@ -643,50 +784,56 @@ function XyTracker_UpdateList()
 
     -- Build display array (current raid members only)
     local displayArray = {}
-    if getn(XyArray) > 0 and inRaid then
-        for i = 1, getn(XyArray) do
-            if currentRaidMembers[XyArray[i]["name"]] then
-                table.insert(displayArray, XyArray[i])
+    local displayCount = 0
+    local xyCount = tgetn(XyArray)
+    if xyCount > 0 and inRaid then
+        for i = 1, xyCount do
+            local item = XyArray[i]
+            if currentRaidMembers[item["name"]] then
+                displayCount = displayCount + 1
+                displayArray[displayCount] = item
             end
         end
     end
 
-    FauxScrollFrame_Update(XyListScrollFrame, getn(displayArray), 18, 25);
+    FauxScrollFrame_Update(XyListScrollFrame, displayCount, 18, 25)
+    local rows = GetRowWidgets()
 
-    if getn(displayArray) > 0 then
-        local offset = FauxScrollFrame_GetOffset(XyListScrollFrame);
+    if displayCount > 0 then
+        local offset = FauxScrollFrame_GetOffset(XyListScrollFrame)
         for i = 1, 18 do
-            local k = offset + i;
-            if k > getn(displayArray) then
-                getglobal("XyFrameListButton" .. i):Hide();
+            local rw = rows[i]
+            local k = offset + i
+            if k > displayCount then
+                if rw.btn then rw.btn:Hide() end
             else
                 local v = displayArray[k]
-                local nameFS = getglobal("XyFrameListButton" .. i .. "Name")
-                local classFS = getglobal("XyFrameListButton" .. i .. "Class")
-                nameFS:SetText(v["name"]);
-                classFS:SetText(ClassDisplayName(v["class"]));
-                local rgb = v["class"] and CLASS_RGB[string.upper(v["class"])]
+                rw.nameFS:SetText(v["name"])
+                rw.classFS:SetText(ClassDisplayName(v["class"]))
+                local rgb = v["class"] and CLASS_RGB[strupper(v["class"])]
                 if rgb then
-                    nameFS:SetTextColor(rgb[1], rgb[2], rgb[3])
-                    classFS:SetTextColor(rgb[1], rgb[2], rgb[3])
+                    rw.nameFS:SetTextColor(rgb[1], rgb[2], rgb[3])
+                    rw.classFS:SetTextColor(rgb[1], rgb[2], rgb[3])
                 else
-                    nameFS:SetTextColor(1, 0.82, 0)
-                    classFS:SetTextColor(1, 1, 1)
+                    rw.nameFS:SetTextColor(1, 0.82, 0)
+                    rw.classFS:SetTextColor(1, 1, 1)
                 end
-                getglobal("XyFrameListButton" .. i .. "Xy"):SetText(XyTracker_TranslateXyString(v["xy"]));
-                getglobal("XyFrameListButton" .. i .. "DKP"):SetText(v["dkp"]);
+                rw.xyFS:SetText(XyTracker_FormatDisplayXy(v["xy"]))
+                rw.dkpFS:SetText(v["dkp"])
                 if IsLeader then
-                    getglobal("XyFrameListButton" .. i .. "AddDkp"):Show();
-                    getglobal("XyFrameListButton" .. i .. "MinusDkp"):Show();
+                    rw.addBtn:Show()
+                    rw.minusBtn:Show()
                 else
-                    getglobal("XyFrameListButton" .. i .. "AddDkp"):Hide();
-                    getglobal("XyFrameListButton" .. i .. "MinusDkp"):Hide();
+                    rw.addBtn:Hide()
+                    rw.minusBtn:Hide()
                 end
-                getglobal("XyFrameListButton" .. i):Show();
+                rw.btn:Show()
             end
         end
     else
-        for i = 1, 18 do getglobal("XyFrameListButton" .. i):Hide(); end
+        for i = 1, 18 do
+            if rows[i].btn then rows[i].btn:Hide() end
+        end
     end
 end
 
@@ -808,50 +955,55 @@ function CheckItemAndAnnounceWish(msg, sender)
             if itemQuality == 2 and XyTrackerOptions.greenModeEnabled  then shouldAnnounce = true end
 
             if shouldAnnounce then
+                XyTracker_EnsureIndex()
                 local wishPlayers = {}
+                local seenPlayers = {}
                 local defDkp = DefaultDKP or 4
 
-                for i = 1, getn(XyArray) do
-                    local info = XyArray[i]
-                    local xy   = info["xy"] or ""
-                    if xy ~= "---NOSR---" and xy ~= "|cFF00FFFFAll SR Done|r" then
-                        local matched = false
-                        -- Match by itemID first
-                        for srID in string.gfind(xy, "|Hitem:(%d+):") do
-                            if srID == targetID then
-                                matched = true
-                                break
-                            end
-                        end
-                        -- Fallback: match plain-text [Item] SRs by name when no item link is stored
-                        if not matched and targetName and not string.find(xy, "|Hitem:") then
-                            local cleanTarget = safeCleanString(targetName)
-                            for plainName in string.gfind(xy, "%[(.-)%]") do
-                                local cleanPlain = safeCleanString(plainName)
-                                if cleanPlain ~= "" and (cleanPlain == cleanTarget or
-                                   string.find(cleanTarget, cleanPlain, 1, true) or
-                                   string.find(cleanPlain, cleanTarget, 1, true)) then
-                                    matched = true
-                                    break
-                                end
-                            end
-                        end
-                        if matched then
-                            table.insert(wishPlayers, { name = info["name"], dkp = info["dkp"] or defDkp })
+                -- O(1) fast-path for itemID-linked SRs via xyByItemId
+                local idList = xyByItemId[targetID]
+                if idList then
+                    for i = 1, tgetn(idList) do
+                        local info = idList[i]
+                        if info and info["name"] and not seenPlayers[info["name"]] then
+                            seenPlayers[info["name"]] = true
+                            tinsert(wishPlayers, { name = info["name"], dkp = info["dkp"] or defDkp })
                         end
                     end
                 end
 
-                if getn(wishPlayers) > 0 then
-                    local msg2 = "*" .. (targetName or targetID) .. "* total " .. getn(wishPlayers) .. " SR: "
-                    for idx = 1, getn(wishPlayers) do
-                        local p = wishPlayers[idx]
-                        msg2 = msg2 .. p.name .. " (" .. p.dkp .. "dkp)"
-                        if idx < getn(wishPlayers) then msg2 = msg2 .. ", " end
+                -- Fallback scan only for plain-text [Item] SRs (entries without |Hitem:)
+                if targetName then
+                    local cleanTarget = safeCleanString(targetName)
+                    if cleanTarget ~= "" then
+                        for i = 1, tgetn(XyArray) do
+                            local info = XyArray[i]
+                            local xy = info and info["xy"] or ""
+                            if info and not seenPlayers[info["name"]] and xy ~= "" and xy ~= "---NOSR---" and xy ~= "|cFF00FFFFAll SR Done|r" and not strfind(xy, "|Hitem:", 1, true) then
+                                for plainName in strgfind(xy, "%[(.-)%]") do
+                                    local cleanPlain = safeCleanString(plainName)
+                                    if cleanPlain ~= "" and (cleanPlain == cleanTarget or
+                                       strfind(cleanTarget, cleanPlain, 1, true) or
+                                       strfind(cleanPlain, cleanTarget, 1, true)) then
+                                        seenPlayers[info["name"]] = true
+                                        tinsert(wishPlayers, { name = info["name"], dkp = info["dkp"] or defDkp })
+                                        break
+                                    end
+                                end
+                            end
+                        end
                     end
-                    SendChatMessage(msg2, "RAID", nil, nil)
+                end
+
+                local wishCount = tgetn(wishPlayers)
+                if wishCount > 0 then
+                    local nameParts = {}
+                    for idx = 1, wishCount do
+                        local p = wishPlayers[idx]
+                        nameParts[idx] = p.name .. " (" .. p.dkp .. "dkp)"
+                    end
+                    SendChatMessage("*" .. (targetName or targetID) .. "* total " .. wishCount .. " SR: " .. tconcat(nameParts, ", "), "RAID", nil, nil)
                 else
-                    -- 无SR，播报提示
                     SendChatMessage("*" .. (targetName or targetID) .. "* no SR, open for bids (1-4) or /roll", "RAID", nil, nil)
                 end
             end
@@ -881,11 +1033,24 @@ function XyTracker_OnEvent(event)
     if event == "PLAYER_LOGIN" then
         XyTracker_InitDefaults()
         HAS_XP3 = pcall(UnitXP, "nop", "nop")
+        if CLASSIC_API_VERSION then
+            this:RegisterEvent("ITEM_DATA_LOAD_RESULT")
+        end
         XyButton_UpdatePosition()
         WasInRaid = (GetNumRaidMembers() > 0)
         XyTracker_UpdateList()
         if WasInRaid then
             SendAddonMessage("XY_SYNC_NEW", "", "RAID")
+        end
+        return
+    end
+
+    if event == "ITEM_DATA_LOAD_RESULT" and arg2 then
+        if XyTrackerFrame and XyTrackerFrame:IsVisible() then
+            XyTracker_ScheduleListUpdate()
+        end
+        if XyTracker_HoveredRow and GameTooltip:IsVisible() and GameTooltip:IsOwned(XyTracker_HoveredRow) then
+            XyTracker_RowOnEnter(XyTracker_HoveredRow)
         end
         return
     end
@@ -909,35 +1074,47 @@ function XyTracker_OnEvent(event)
         XyTracker_OnSystemMessage()
     end
 
-    -- Auto-deduct DKP when loot is received (supports enUS & zhCN/item patterns)
+    -- Auto-deduct DKP when loot is received (supports enUS & zhCN patterns)
     if event == "CHAT_MSG_LOOT" and XyTrackerOptions and XyTrackerOptions.autoMinDkp then
         local player, itemLink
-        local _, _, p1, l1 = string.find(arg1, "(.+) receives loot: (.+)%.")
+        local _, _, p1, l1 = strfind(arg1, "(.+) receives loot: (.+)%.")
         if p1 and l1 then
             player, itemLink = p1, l1
         else
-            local _, _, lSelf = string.find(arg1, "You receive loot: (.+)%.")
+            local _, _, lSelf = strfind(arg1, "You receive loot: (.+)%.")
             if lSelf then
                 player, itemLink = UnitName("player"), lSelf
             else
-                local _, _, p2, l2 = string.find(arg1, "(.+) receives item: (.+)%.")
+                local _, _, p2, l2 = strfind(arg1, "(.+) receives item: (.+)%.")
                 if p2 and l2 then
                     player, itemLink = p2, l2
+                else
+                    -- zhCN loot patterns: 你获得了物品：[Link]。 / Player获得了物品：[Link]。
+                    local _, _, lZhSelf = strfind(arg1, "^你获得了物品：(.+)")
+                    if lZhSelf then
+                        player, itemLink = UnitName("player"), strgsub(lZhSelf, "。$", "")
+                    else
+                        local _, _, pZh, lZh = strfind(arg1, "^(.+)获得了物品：(.+)")
+                        if pZh and lZh then
+                            player, itemLink = pZh, strgsub(lZh, "。$", "")
+                        end
+                    end
                 end
             end
         end
         if player and itemLink then
-            local currentTime   = GetTime()
+            local currentTime   = _GetTime()
             local playerMessage = raidMessages[player]
 
             if playerMessage and (currentTime - playerMessage.timestamp) <= 60 then
-                local _, _, itemColor = string.find(itemLink, "|c(%x+)|H")
+                local _, _, itemColor = strfind(itemLink, "|c(%x+)|H")
+                local lcColor = itemColor and strlower(itemColor) or ""
                 local shouldDeduct    = false
 
-                if   itemColor == "ffa335ee" and XyTrackerOptions.purpleModeEnabled then shouldDeduct = true
-                elseif itemColor == "ff0070dd" and XyTrackerOptions.blueModeEnabled  then shouldDeduct = true
-                elseif itemColor == "ff1eff00" and XyTrackerOptions.greenModeEnabled  then shouldDeduct = true
-                elseif itemColor == "ffff8000" then shouldDeduct = true
+                if     lcColor == "ffa335ee" and XyTrackerOptions.purpleModeEnabled then shouldDeduct = true
+                elseif lcColor == "ff0070dd" and XyTrackerOptions.blueModeEnabled  then shouldDeduct = true
+                elseif lcColor == "ff1eff00" and XyTrackerOptions.greenModeEnabled  then shouldDeduct = true
+                elseif lcColor == "ffff8000" then shouldDeduct = true
                 end
 
                 if shouldDeduct and IsLeader then
@@ -945,7 +1122,7 @@ function XyTracker_OnEvent(event)
                     local number = playerMessage.message
 
                     if info then
-                        local curDkp = tonumber(info["dkp"]) or (DefaultDKP or 4)
+                        local curDkp = _tonumber(info["dkp"]) or (DefaultDKP or 4)
                         -- Deduct DKP based on bid number
                         if     number == 0 then -- No deduct, just remove item
                         elseif number == 5 then -- No deduct (SR fulfilled at cost)
@@ -958,28 +1135,30 @@ function XyTracker_OnEvent(event)
                             SendChatMessage(player .. " -" .. deduct .. "dkp (bid " .. number .. "dkp - 5dkp), remaining: [" .. info["dkp"] .. "]", "RAID", nil, nil)
                         end
 
-                        -- Remove obtained item from SR
+                        -- Remove obtained item from SR (itemID-first for cross-locale raids)
                         if info["xy"] and info["xy"] ~= "---NOSR---" and info["xy"] ~= "|cFF00FFFFAll SR Done|r" then
-                            local _, _, itemName = string.find(itemLink, "|h%[(.-)%]|h")
+                            local _, _, lootItemId = strfind(itemLink, "|Hitem:(%d+):")
+                            local _, _, itemName = strfind(itemLink, "|h%[(.-)%]|h")
                             if not itemName then
-                                _, _, itemName = string.find(itemLink, "%[(.-)%]")
+                                _, _, itemName = strfind(itemLink, "%[(.-)%]")
                             end
-                            if itemName and itemName ~= "" then
+                            if (lootItemId and lootItemId ~= "") or (itemName and itemName ~= "") then
                                 local oldXy = info["xy"]
-                                info["xy"]  = MarkItemAsCompleted(oldXy, itemName)
+                                info["xy"]  = MarkItemAsCompleted(oldXy, itemName, lootItemId)
                                 if info["xy"] ~= oldXy then
+                                    XyTracker_MarkIndexDirty()
                                     if info["xy"] == "|cFF00FFFFAll SR Done|r" then
                                         SendChatMessage(player .. " has completed all SR items", "RAID", this.language, nil)
-                                    elseif string.find(info["xy"], "^|cFF00FFFFPartial SR Done|r") then
-                                        local remaining = string.gsub(info["xy"], "^|cFF00FFFFPartial SR Done|r", "")
+                                    elseif strfind(info["xy"], "^|cFF00FFFFPartial SR Done|r") then
+                                        local remaining = strgsub(info["xy"], "^|cFF00FFFFPartial SR Done|r", "")
                                         SendChatMessage(player .. " received an SR item, remaining SR: " .. remaining, "RAID", this.language, nil)
                                     end
                                 end
                             end
                         end
 
-                        XyTracker_UpdateList()
-                        syncXy()
+                        XyTracker_ScheduleListUpdate()
+                        syncXyPlayer(info)
                         raidMessages[player] = nil
                     end
                 end
@@ -1026,9 +1205,9 @@ function XyTracker_OnEvent(event)
         XyTracker_NotifyTaskbar()
     end
 
-    -- Member requests sync: leader sends data
+    -- Member requests sync: leader sends data (4s cooldown prevents 40-man join storms)
     if event == "CHAT_MSG_ADDON" and arg1 == "XY_SYNC_NEW" and IsLeader then
-        syncXy()
+        syncXy(false)
     end
 
     -- Receive sync data from leader
@@ -1067,10 +1246,13 @@ function XyTracker_OnEvent(event)
     end
 
     -- Roll monitor: capture /roll results while rolling is active (enUS & zhCN)
-    if event == "CHAT_MSG_SYSTEM" and isRolling and rollEndTime and rollEndTime > GetTime() then
-        local _, _, player, roll, min_roll, max_roll = string.find(arg1, "(.+) rolls (%d+) %((%d+)-(%d+)%)")
+    if event == "CHAT_MSG_SYSTEM" and isRolling and rollEndTime and rollEndTime > _GetTime() then
+        local _, _, player, roll, min_roll, max_roll = strfind(arg1, "(.+) rolls (%d+) %((%d+)-(%d+)%)")
         if not player then
-            _, _, player, roll, min_roll, max_roll = string.find(arg1, "(.+)rolled(%d+)（(%d+)-(%d+)）")
+            _, _, player, roll, min_roll, max_roll = strfind(arg1, "(.+)掷出%s*(%d+)（(%d+)-(%d+)）")
+        end
+        if not player then
+            _, _, player, roll, min_roll, max_roll = strfind(arg1, "(.+)掷出%s*(%d+)%((%d+)-(%d+)%)")
         end
         if player and min_roll == "1" and max_roll == "100" then
             local exis = false
@@ -1138,8 +1320,8 @@ function XyTracker_OnSystemMessage()
     end
     if links ~= "" then
         XyTracker_OnXy(arg2, links)
-        XyTracker_UpdateList()
-        syncXy()
+        XyTracker_ScheduleListUpdate()
+        syncXyPlayer(getXyInfo(arg2))
     end
 end
 
@@ -1150,38 +1332,39 @@ function receiveXySync(msg, sender)
     local defDkp = DefaultDKP or 4
 
     -- Sync header packet
-    for n, x in string.gfind(msg, "n=(.+),x=(.+)") do
-        Xys     = tonumber(x) or 0
+    for n, x in strgfind(msg, "n=(.+),x=(.+)") do
+        Xys     = _tonumber(x) or 0
         XyArray = {}
+        XyTracker_MarkIndexDirty()
         XyTracker_ScheduleListUpdate()
         return
     end
 
-    -- Player data packets
+    -- Player data packets (O(1) incremental xyByPlayer update; lazy xyItemId rebuild avoids O(N^2) on 40-man sync)
+    XyTracker_EnsurePlayerIndex()
     local matchedPacket = false
-    for p, c, x, s in string.gfind(msg, "p=(.+),c=(.+),x=(.+),s=(.+)") do
+    for p, c, x, s in strgfind(msg, "p=(.+),c=(.+),x=(.+),s=(.+)") do
         matchedPacket = true
-        local found = false
-        for i = 1, getn(XyArray) do
-            if XyArray[i]["name"] == p then
-                found             = true
-                XyArray[i]["class"] = c
-                XyArray[i]["xy"]    = (x == "---NOSR---") and "" or x
-                XyArray[i]["dkp"]   = tonumber(s) or defDkp
-                break
-            end
-        end
-        if not found then
-            table.insert(XyArray, {
+        local cleanVal = (x == "---NOSR---") and "" or x
+        local info = xyByPlayer[p]
+        if info then
+            info["class"] = c
+            info["xy"]    = cleanVal
+            info["dkp"]   = _tonumber(s) or defDkp
+        else
+            info = {
                 name  = p,
                 class = c,
-                xy    = (x == "---NOSR---") and "" or x,
-                dkp   = tonumber(s) or defDkp
-            })
+                xy    = cleanVal,
+                dkp   = _tonumber(s) or defDkp
+            }
+            tinsert(XyArray, info)
+            xyByPlayer[p] = info
         end
+        XyTracker_MarkItemIdDirty()
         if x and x ~= "---NOSR---" and C_Item and C_Item.IsItemDataCachedByID and C_Item.RequestLoadItemDataByID then
-            for itemIDStr in string.gfind(x, "|Hitem:(%d+):") do
-                local itemID = tonumber(itemIDStr)
+            for itemIDStr in strgfind(x, "|Hitem:(%d+):") do
+                local itemID = _tonumber(itemIDStr)
                 if itemID and not C_Item.IsItemDataCachedByID(itemID) then
                     C_Item.RequestLoadItemDataByID(itemID)
                 end
@@ -1192,37 +1375,37 @@ function receiveXySync(msg, sender)
 
     -- Fallback for truncated >254-byte XY_SYNC packets from older/other clients (missing ",s=<dkp>")
     if not matchedPacket then
-        local _, _, p, c, x = string.find(msg, "^p=([^,]+),c=([^,]+),x=(.+)$")
+        local _, _, p, c, x = strfind(msg, "^p=([^,]+),c=([^,]+),x=(.+)$")
         if p and c and x then
             local cleanX = ""
-            if string.find(x, "|Hitem:") then
-                for link in string.gfind(x, "|c%x+|Hitem:.-|h%[.-%]|h|r") do
-                    cleanX = cleanX .. link
+            if strfind(x, "|Hitem:", 1, true) then
+                local parts = {}
+                for link in strgfind(x, "|c%x+|Hitem:.-|h%[.-%]|h|r") do
+                    tinsert(parts, link)
                 end
+                cleanX = tconcat(parts)
             elseif x ~= "---NOSR---" then
                 cleanX = x
             end
-            local found = false
-            for i = 1, getn(XyArray) do
-                if XyArray[i]["name"] == p then
-                    found             = true
-                    XyArray[i]["class"] = c
-                    XyArray[i]["xy"]    = cleanX
-                    XyArray[i]["dkp"]   = tonumber(XyArray[i]["dkp"]) or defDkp
-                    break
-                end
-            end
-            if not found then
-                table.insert(XyArray, {
+            local info = xyByPlayer[p]
+            if info then
+                info["class"] = c
+                info["xy"]    = cleanX
+                info["dkp"]   = _tonumber(info["dkp"]) or defDkp
+            else
+                info = {
                     name  = p,
                     class = c,
                     xy    = cleanX,
                     dkp   = defDkp
-                })
+                }
+                tinsert(XyArray, info)
+                xyByPlayer[p] = info
             end
+            XyTracker_MarkItemIdDirty()
             if cleanX ~= "" and C_Item and C_Item.IsItemDataCachedByID and C_Item.RequestLoadItemDataByID then
-                for itemIDStr in string.gfind(cleanX, "|Hitem:(%d+):") do
-                    local itemID = tonumber(itemIDStr)
+                for itemIDStr in strgfind(cleanX, "|Hitem:(%d+):") do
+                    local itemID = _tonumber(itemIDStr)
                     if itemID and not C_Item.IsItemDataCachedByID(itemID) then
                         C_Item.RequestLoadItemDataByID(itemID)
                     end
@@ -1233,32 +1416,55 @@ function receiveXySync(msg, sender)
     end
 end
 
-function syncXy()
-    local n = getn(XyArray)
+local lastFullSyncTime = 0
+local FULL_SYNC_COOLDOWN = 4
+
+local function SendSingleSyncPacket(info, defDkp)
+    if not info or not info["name"] then return end
+    -- P0 fix: empty string "" is truthy in Lua; must normalize "" to "---NOSR---"
+    -- so receiveXySync's "x=(.+),s=(.+)" never drops into the truncated fallback!
+    local rawXy = info["xy"]
+    local xy    = (rawXy and rawXy ~= "") and rawXy or "---NOSR---"
+    local dkp   = info["dkp"]   or defDkp
+    local class = info["class"] or "none"
+    local prefix = "p=" .. info["name"] .. ",c=" .. class .. ",x="
+    local suffix = ",s=" .. dkp
+    local maxXyLen = 254 - strlen(prefix) - strlen(suffix)
+    if strlen(xy) > maxXyLen and maxXyLen > 0 then
+        local parts = {}
+        local usedLen = 0
+        for link in strgfind(xy, "|c%x+|Hitem:.-|h%[.-%]|h|r") do
+            local llen = strlen(link)
+            if usedLen + llen <= maxXyLen then
+                tinsert(parts, link)
+                usedLen = usedLen + llen
+            else
+                break
+            end
+        end
+        xy = (usedLen > 0) and tconcat(parts) or strsub(xy, 1, maxXyLen)
+    end
+    SendAddonMessage("XY_SYNC", prefix .. xy .. suffix, "RAID")
+end
+
+-- Delta-sync a single player's SR/DKP (100% backward-compatible with receiveXySync)
+function syncXyPlayer(info)
+    if not info then return end
+    SendSingleSyncPacket(info, DefaultDKP or 4)
+end
+
+function syncXy(force)
+    local now = _GetTime()
+    if force == false and (now - lastFullSyncTime) < FULL_SYNC_COOLDOWN then
+        return
+    end
+    lastFullSyncTime = now
+    local n = tgetn(XyArray)
     if n > 0 then
         local defDkp = DefaultDKP or 4
         SendAddonMessage("XY_SYNC", "n=" .. n .. ",x=" .. (Xys or 0), "RAID")
         for i = 1, n do
-            local info  = XyArray[i]
-            local xy    = info["xy"]    or "---NOSR---"
-            local dkp   = info["dkp"]   or defDkp
-            local class = info["class"] or "none"
-            local prefix = "p=" .. info["name"] .. ",c=" .. class .. ",x="
-            local suffix = ",s=" .. dkp
-            local maxXyLen = 254 - string.len(prefix) - string.len(suffix)
-            if string.len(xy) > maxXyLen and maxXyLen > 0 then
-                -- Trim to last complete item link if possible so SendAddonMessage stays <= 254 bytes
-                local trimmed = ""
-                for link in string.gfind(xy, "|c%x+|Hitem:.-|h%[.-%]|h|r") do
-                    if string.len(trimmed) + string.len(link) <= maxXyLen then
-                        trimmed = trimmed .. link
-                    else
-                        break
-                    end
-                end
-                xy = (trimmed ~= "") and trimmed or string.sub(xy, 1, maxXyLen)
-            end
-            SendAddonMessage("XY_SYNC", prefix .. xy .. suffix, "RAID")
+            SendSingleSyncPacket(XyArray[i], defDkp)
         end
     end
 end
@@ -1290,21 +1496,19 @@ function EnableLeaderOperation()
 end
 
 function XyQuery(player, dkpnumber)
-    for i = 1, getn(XyArray) do
-        local name = XyArray[i]["name"]
-        if player == name then
-            local xy         = XyArray[i]["xy"] or ""
-            local currentDKP = XyArray[i]["dkp"]
-            if dkpnumber and dkpnumber ~= 0 then
-                if dkpnumber > 0 then
-                    SendChatMessage(player .. " +[" .. dkpnumber .. "]dkp, remaining: [" .. currentDKP .. "]", "RAID", this.language, nil);
-                else
-                    SendChatMessage(player .. " -[" .. (0 - dkpnumber) .. "]dkp, remaining: [" .. currentDKP .. "]", "RAID", this.language, nil);
-                end
+    XyTracker_EnsureIndex()
+    local info = xyByPlayer[player]
+    if info then
+        local xy         = XyTracker_TranslateXyString(info["xy"] or "")
+        local currentDKP = info["dkp"]
+        if dkpnumber and dkpnumber ~= 0 then
+            if dkpnumber > 0 then
+                SendChatMessage(player .. " +[" .. dkpnumber .. "]dkp, remaining: [" .. currentDKP .. "]", "RAID", this.language, nil)
             else
-                SendChatMessage(player .. " SR: [" .. xy .. "], remaining dkp: [" .. currentDKP .. "]", "RAID", this.language, nil);
+                SendChatMessage(player .. " -[" .. (0 - dkpnumber) .. "]dkp, remaining: [" .. currentDKP .. "]", "RAID", this.language, nil)
             end
-            break
+        else
+            SendChatMessage(player .. " SR: [" .. xy .. "], remaining dkp: [" .. currentDKP .. "]", "RAID", this.language, nil)
         end
     end
 end
@@ -1313,20 +1517,20 @@ function XyTracker_OnXy(name, Xy)
     local info = getXyInfo(name)
     if not info then return end
     info["xy"] = Xy
+    XyTracker_MarkIndexDirty()
 
     if IsLeader then XyTracker_ShowXyWindow() end
 
-    -- Alert if multiple players SR the same item
-    if XyTrackerOptions and XyTrackerOptions.AutoAnnounce then
-        for itemName in string.gfind(Xy, "|h%[(.-)%]|h") do
-            local count = 0
-            for i = 1, getn(XyArray) do
-                for otherItem in string.gfind(XyArray[i]["xy"] or "", "|h%[(.-)%]|h") do
-                    if otherItem == itemName then count = count + 1; break end
-                end
-            end
+    -- Alert if multiple players SR the same item (O(1) itemID-first index, cross-locale safe)
+    if XyTrackerOptions and XyTrackerOptions.AutoAnnounce and Xy then
+        XyTracker_EnsureIndex()
+        for srId, itemName in strgfind(Xy, "|Hitem:(%d+):.-|h%[(.-)%]|h") do
+            local list = xyByItemId[srId]
+            local count = list and tgetn(list) or 0
             if count >= 2 then
-                SendChatMessage("*" .. itemName .. "* already has " .. count .. " ppl SR", "RAID", nil, nil)
+                local displayName = XyTracker_TranslateXyString("[" .. itemName .. "]")
+                displayName = strgsub(displayName, "^%[(.-)%]$", "%1")
+                SendChatMessage("*" .. displayName .. "* already has " .. count .. " ppl SR", "RAID", nil, nil)
             end
         end
     end
@@ -1370,6 +1574,7 @@ StaticPopupDialogs["XYTRACKER_CONFIRM_RESET"] = {
 
 function XyTracker_DoActualClear()
     XyArray    = {}
+    XyTracker_MarkIndexDirty()
     XyItemCount = {}  -- Clear SR item counts
     NoXyList   = ""
     local defDkp = DefaultDKP or 4
@@ -1407,7 +1612,8 @@ function XyTracker_OnRefreshButtonClick()
                 if existingWishes[name] then
                     XyArray[existingWishes[name].index]["class"] = classToken  -- Update class
                 else
-                    table.insert(XyArray, { name = name, class = classToken, xy = "---NOSR---", dkp = defDkp })
+                    tinsert(XyArray, { name = name, class = classToken, xy = "---NOSR---", dkp = defDkp })
+                    XyTracker_MarkIndexDirty()
                 end
             end
         end
@@ -1460,32 +1666,36 @@ if not IsLeader then return end
         sortText = sortText .. (Xy_SortOptions.itemway == "desc" and " (desc)" or " (asc)")
         SendChatMessage("Sorted by |cffff0000" .. sortText .. "|r - SR report:", "RAID", currentLanguage, nil);
 
-        -- Send one message every 0.5 seconds
-        XyBroadcastTimer = CreateFrame("Frame");
-        XyBroadcastTimer.elapsed = 0;
+        -- Send one message every 0.5 seconds (reuse single persistent frame to prevent Frame leaks)
+        if not XyBroadcastTimer then
+            XyBroadcastTimer = CreateFrame("Frame")
+            XyBroadcastTimer.Cancel = function(self)
+                self:SetScript("OnUpdate", nil)
+                self:Hide()
+            end
+        end
+        XyBroadcastTimer.elapsed = 0
+        XyBroadcastTimer:Show()
         XyBroadcastTimer:SetScript("OnUpdate", function()
-            this.elapsed = this.elapsed + arg1;
+            this.elapsed = this.elapsed + (arg1 or 0)
             if this.elapsed >= 0.5 then
-                this.elapsed = 0;
-                if XyCurrentBroadcastIndex <= getn(XyBroadcastList) then
+                this.elapsed = 0
+                if XyCurrentBroadcastIndex <= tgetn(XyBroadcastList) then
                     local info = XyBroadcastList[XyCurrentBroadcastIndex]
                     if info and info["xy"] and info["xy"] ~= "---NOSR---" and info["xy"] ~= "" then
-                        SendChatMessage(string.format("*SR* %s (%s): %s [%sdkp]",
-                            info["name"], ClassDisplayName(info["class"]), info["xy"], tostring(info["dkp"] or defDkp)),
-                            "RAID", currentLanguage, nil);
+                        SendChatMessage(strfmt("*SR* %s (%s): %s [%sdkp]",
+                            info["name"], ClassDisplayName(info["class"]), info["xy"], _tostring(info["dkp"] or defDkp)),
+                            "RAID", currentLanguage, nil)
                     end
-                    XyCurrentBroadcastIndex = XyCurrentBroadcastIndex + 1;
+                    XyCurrentBroadcastIndex = XyCurrentBroadcastIndex + 1
                 else
-                    SendChatMessage("SR report complete.", "RAID", currentLanguage, nil);
-                    this:Cancel();
+                    SendChatMessage("SR report complete.", "RAID", currentLanguage, nil)
+                    this:Cancel()
                 end
             end
-        end);
-        XyBroadcastTimer.Cancel = function(self)
-            self:SetScript("OnUpdate", nil); XyBroadcastTimer = nil;
-        end;
+        end)
     else
-        DEFAULT_CHAT_FRAME:AddMessage("XyTracker: You must be in a raid group.");
+        DEFAULT_CHAT_FRAME:AddMessage("XyTracker: You must be in a raid group.")
     end
 end
 
@@ -1497,29 +1707,31 @@ function XyTracker_OnExportButtonClick()
 
     if totalMembers and totalMembers > 0 then
         for i = 1, totalMembers do
-            local rname = GetRaidRosterInfo(i)
+            local rname = _GetRaidRosterInfo(i)
             if rname then currentRaidMembers[rname] = true end
         end
-        for i = 1, getn(XyArray) do
+        for i = 1, tgetn(XyArray) do
             if currentRaidMembers[XyArray[i]["name"]] then
-                table.insert(displayArray, XyArray[i])
+                tinsert(displayArray, XyArray[i])
             end
         end
     end
-    if getn(displayArray) == 0 then displayArray = XyArray end
+    if tgetn(displayArray) == 0 then displayArray = XyArray end
 
-    local csvText = ""
-    for i = 1, getn(displayArray) do
-        local xy = XyTracker_TranslateXyString(displayArray[i]["xy"] or "")
-        local dkp = displayArray[i]["dkp"] or defDkp
-        csvText = csvText .. ClassDisplayName(displayArray[i]["class"]) .. "-" .. displayArray[i]["name"] .. "-" .. xy .. "-remaining:[" .. dkp .. "]dkp\n"
+    local csvLines = {}
+    for i = 1, tgetn(displayArray) do
+        local row = displayArray[i]
+        local xy = XyTracker_TranslateXyString(row["xy"] or "")
+        local dkp = row["dkp"] or defDkp
+        csvLines[i] = ClassDisplayName(row["class"]) .. "-" .. row["name"] .. "-" .. xy .. "-remaining:[" .. dkp .. "]dkp"
     end
+    local csvText = (tgetn(csvLines) > 0) and (tconcat(csvLines, "\n") .. "\n") or ""
 
-    getglobal("XyExportEdit"):SetText(csvText);
+    _getglobal("XyExportEdit"):SetText(csvText)
     if XyExportScrollFrame and XyExportScrollFrame.UpdateScrollChildRect then
-        XyExportScrollFrame:UpdateScrollChildRect();
+        XyExportScrollFrame:UpdateScrollChildRect()
     end
-    getglobal("XyExportFrame"):Show();
+    _getglobal("XyExportFrame"):Show()
 end
 
 function Xy_FixZero(num)
@@ -1536,8 +1748,8 @@ function XyAddDkp(player, score)
     if not player or not score then return end
     local info = getXyInfo(player)
     if info then
-        info["dkp"] = (tonumber(info["dkp"]) or (DefaultDKP or 4)) + score
-        XyTracker_UpdateList(); XyQuery(player, score); syncXy()
+        info["dkp"] = (_tonumber(info["dkp"]) or (DefaultDKP or 4)) + score
+        XyTracker_ScheduleListUpdate(); XyQuery(player, score); syncXyPlayer(info)
     end
 end
 
@@ -1545,8 +1757,8 @@ function XyMinusDkp(player, score)
     if not player or not score then return end
     local info = getXyInfo(player)
     if info then
-        info["dkp"] = (tonumber(info["dkp"]) or (DefaultDKP or 4)) - score
-        XyTracker_UpdateList(); XyQuery(player, -score); syncXy()
+        info["dkp"] = (_tonumber(info["dkp"]) or (DefaultDKP or 4)) - score
+        XyTracker_ScheduleListUpdate(); XyQuery(player, -score); syncXyPlayer(info)
     end
 end
 
@@ -1612,6 +1824,7 @@ function XyTracker_RowOnEnter(self)
     local xy     = xyText and xyText:GetText()
     if not xy or xy == "" or xy == "---NOSR---" then return end
 
+    XyTracker_HoveredRow = self
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
 
     local shownFirst = false
@@ -1709,33 +1922,31 @@ end
 -- title, enchanted/suffixed variants) -- itemID can't collide that way.
 -- Used when the tooltip hooks below can get a real itemID (ClassicAPI's
 -- GameTooltip:GetItem()); falls back to XYLIST1(name) when they can't.
+-- O(1) indexed SR list lookup by itemID (eliminates per-hover full XyArray gfind scans)
 function XYLIST1byID(itemID)
     if XyArray == nil or not itemID then return nil end
-    itemID = tostring(itemID)
+    XyTracker_EnsureIndex()
+    local list = xyByItemId[_tostring(itemID)]
+    if not list then return nil end
+    local num = tgetn(list)
+    if num == 0 then return nil end
+
     local defDkp = DefaultDKP or 4
-    local num = 0; local p = 0; local itemname = ""; local NOW
-    for i = 1, getn(XyArray) do
-        local info = XyArray[i]
-        local xy   = info["xy"] or ""
-        for srID, item_name in string.gfind(xy, "|Hitem:(%d+):.-|h%[(.-)%]|h") do
-            if srID == itemID then
-                num = num + 1
-                local color = ClasstoColor(info["class"])
-                local dkp = info["dkp"] or defDkp
-                if p == 3 then
-                    itemname = itemname .. "\n " .. color .. info["name"] .. "|r(" .. dkp .. "dkp)"
-                    p = 0
-                else
-                    itemname = itemname .. " " .. color .. info["name"] .. "|r(" .. dkp .. "dkp)"
-                end
-                p = p + 1; NOW = item_name
-            end
+    local parts = {}
+    local p = 0
+    for i = 1, num do
+        local info = list[i]
+        local color = ClasstoColor(info["class"])
+        local dkp = info["dkp"] or defDkp
+        if p == 3 then
+            parts[i] = "\n " .. color .. info["name"] .. "|r(" .. dkp .. "dkp)"
+            p = 0
+        else
+            parts[i] = " " .. color .. info["name"] .. "|r(" .. dkp .. "dkp)"
         end
+        p = p + 1
     end
-    if itemname ~= "" and NOW then
-        return "\n SR: " .. itemname .. "|cff9FFFA0\n  --total (" .. num .. ") ppl SR--\n|r"
-    end
-    return nil
+    return "\n SR: " .. tconcat(parts) .. "|cff9FFFA0\n  --total (" .. num .. ") ppl SR--\n|r"
 end
 
 -- AtlasLoot tooltip: show SR players when hovering items
@@ -1908,42 +2119,43 @@ function XYLIST1(Iname)
     return nil
 end
 
--- Return SR info string for a player by name (tooltip)
+-- Return SR info string for a player by name (O(1) player & itemID lookup + optional EN translation)
 function XYLISTbyPlayer(playername)
     if XyArray == nil or not playername or playername == "" then return nil end
-    local n = getn(XyArray)
+    XyTracker_EnsureIndex()
     local defDkp = DefaultDKP or 4
-    local num = 0; local NOW; local dkp; local playxy
 
-    local _, _, extracted = string.find(playername, " (%S+)")
+    local _, _, extracted = strfind(playername, " (%S+)")
     playername = extracted or playername
 
-    for i = 1, n do
-        if XyArray[i]["name"] == playername then
-            local rawXy = XyArray[i]["xy"] or ""
-            if rawXy == "" or rawXy == "---NOSR---" then return nil end
-            local _, _, extracted2 = string.find(rawXy, "|h%[(.-)%]|h")
-            playxy = extracted2 or rawXy
-            NOW    = rawXy
-            dkp    = XyArray[i]["dkp"] or defDkp
-            break
-        end
-    end
+    local info = xyByPlayer[playername]
+    if not info then return nil end
+    local rawXy = info["xy"] or ""
+    if rawXy == "" or rawXy == "---NOSR---" then return nil end
+    local dkp = info["dkp"] or defDkp
 
-    if not NOW or NOW == "" or NOW == "---NOSR---" then return nil end
-
-    for i = 1, n do
-        local xy = XyArray[i]["xy"] or ""
-        if xy ~= "" and xy ~= "---NOSR---" then
-            local _, _, xy_name = string.find(xy, "|h%[(.-)%]|h")
-            xy_name = xy_name or xy
-            if xy_name and xy_name == playxy then
-                num = num + 1
+    local num = 0
+    local _, _, firstItemId = strfind(rawXy, "|Hitem:(%d+):")
+    if firstItemId and xyByItemId[firstItemId] then
+        num = tgetn(xyByItemId[firstItemId])
+    else
+        local _, _, extracted2 = strfind(rawXy, "|h%[(.-)%]|h")
+        local playxy = extracted2 or rawXy
+        local n = tgetn(XyArray)
+        for i = 1, n do
+            local xy = XyArray[i]["xy"] or ""
+            if xy ~= "" and xy ~= "---NOSR---" then
+                local _, _, xy_name = strfind(xy, "|h%[(.-)%]|h")
+                xy_name = xy_name or xy
+                if xy_name and xy_name == playxy then
+                    num = num + 1
+                end
             end
         end
     end
 
-    return " SR: " .. NOW .. " (" .. dkp .. "dkp)\n   |cff9FFFA0--(" .. num .. ") ppl SR--|r"
+    local displayXy = XyTracker_TranslateXyString(rawXy)
+    return " SR: " .. displayXy .. " (" .. dkp .. "dkp)\n   |cff9FFFA0--(" .. num .. ") ppl SR--|r"
 end
 
 -- Update the SR manager name display at the bottom of the frame
