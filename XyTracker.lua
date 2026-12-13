@@ -13,6 +13,7 @@ local strfmt    = string.format
 local tinsert   = table.insert
 local tconcat   = table.concat
 local tgetn     = table.getn
+local twipe     = table.wipe -- ClassicAPI native C++ table.wipe fast-path (nil on stock 1.12)
 local mceil     = math.ceil
 local _getglobal = getglobal
 local _tonumber  = tonumber
@@ -23,6 +24,7 @@ local _GetRaidRosterInfo = GetRaidRosterInfo
 -- Event-driven O(1) lookup indices (separated so 40-packet XY_SYNC never causes O(N^2) rebuilds)
 local xyByPlayer      = {}
 local xyByItemId      = {}
+local xyByItemName    = {}
 local xyPlayerDirty   = true
 local xyItemIdDirty   = true
 
@@ -38,7 +40,7 @@ end
 local function XyTracker_EnsurePlayerIndex()
     if not xyPlayerDirty then return end
     xyPlayerDirty = false
-    xyByPlayer = {}
+    if twipe then twipe(xyByPlayer) else xyByPlayer = {} end
     if not XyArray then return end
     local n = tgetn(XyArray)
     for i = 1, n do
@@ -49,29 +51,73 @@ local function XyTracker_EnsurePlayerIndex()
     end
 end
 
+local function IndexItemNameKey(rawName, info, seenNames)
+    if not rawName or rawName == "" then return end
+    local k = strlower(rawName)
+    if k == "" then return end
+    if not seenNames[k] then
+        seenNames[k] = true
+        local list = xyByItemName[k]
+        if not list then
+            list = {}
+            xyByItemName[k] = list
+        end
+        tinsert(list, info)
+    end
+end
+
 local function XyTracker_EnsureIndex()
     XyTracker_EnsurePlayerIndex()
     if not xyItemIdDirty then return end
     xyItemIdDirty = false
-    xyByItemId = {}
+    if twipe then twipe(xyByItemId) else xyByItemId = {} end
+    if twipe then twipe(xyByItemName) else xyByItemName = {} end
     if not XyArray then return end
     local n = tgetn(XyArray)
     for i = 1, n do
         local info = XyArray[i]
         if info and info["name"] then
             local xy = info["xy"]
-            if xy and xy ~= "" and xy ~= "---NOSR---" and strfind(xy, "|Hitem:", 1, true) then
-                local seenIds = nil
-                for srID in strgfind(xy, "|Hitem:(%d+):") do
-                    if not seenIds or not seenIds[srID] then
-                        if not seenIds then seenIds = {} end
-                        seenIds[srID] = true
-                        local list = xyByItemId[srID]
-                        if not list then
-                            list = {}
-                            xyByItemId[srID] = list
+            if xy and xy ~= "" and xy ~= "---NOSR---" then
+                local seenNames = {}
+                if strfind(xy, "|Hitem:", 1, true) then
+                    local seenIds = nil
+                    for srID in strgfind(xy, "|Hitem:(%d+):") do
+                        if not seenIds or not seenIds[srID] then
+                            if not seenIds then seenIds = {} end
+                            seenIds[srID] = true
+                            local list = xyByItemId[srID]
+                            if not list then
+                                list = {}
+                                xyByItemId[srID] = list
+                            end
+                            tinsert(list, info)
                         end
-                        tinsert(list, info)
+                    end
+                    for linkName in strgfind(xy, "|h%[(.-)%]|h") do
+                        IndexItemNameKey(linkName, info, seenNames)
+                    end
+                else
+                    local hasBracket = false
+                    for plainName in strgfind(xy, "%[(.-)%]") do
+                        hasBracket = true
+                        IndexItemNameKey(plainName, info, seenNames)
+                        if WoWTranslate_LookupSync then
+                            local tr = WoWTranslate_LookupSync(plainName, "en")
+                            if tr and tr ~= "" and tr ~= plainName then
+                                IndexItemNameKey(tr, info, seenNames)
+                            end
+                        end
+                    end
+                    if not hasBracket then
+                        local trimmed = strgsub(strgsub(xy, "^%s+", ""), "%s+$", "")
+                        IndexItemNameKey(trimmed, info, seenNames)
+                        if WoWTranslate_LookupSync then
+                            local tr = WoWTranslate_LookupSync(trimmed, "en")
+                            if tr and tr ~= "" and tr ~= trimmed then
+                                IndexItemNameKey(tr, info, seenNames)
+                            end
+                        end
                     end
                 end
             end
@@ -82,6 +128,10 @@ end
 function XyTracker_NotifyTaskbar()
     if HAS_XP3 then
         pcall(UnitXP, "notify", "taskbarIcon")
+        -- UnitXP SP3 v94: plays Windows system chime only when WoW is in the background
+        pcall(UnitXP, "notify", "systemSound", "SystemAsterisk")
+    elseif type(FlashClientIcon) == "function" then
+        pcall(FlashClientIcon, true)
     end
 end
 
@@ -2141,50 +2191,61 @@ function XYLIST(Iname)
     return nil
 end
 
--- Return SR list string for an item (multi-item SR per player)
+-- Return SR list string for an item (O(1) indexed fast-path for both linked & plain-text SRs)
 function XYLIST1(Iname)
     if XyArray == nil or not Iname or Iname == "" then return nil end
+    XyTracker_EnsureIndex()
+    local list = xyByItemName[strlower(Iname)]
+    if list then
+        local num = tgetn(list)
+        if num > 0 then
+            local defDkp = DefaultDKP or 4
+            local parts = {}
+            local p = 0
+            for i = 1, num do
+                local info = list[i]
+                local color = ClasstoColor(info["class"])
+                local dkp = info["dkp"] or defDkp
+                if p == 3 then
+                    parts[i] = "\n " .. color .. info["name"] .. "|r(" .. dkp .. "dkp)"
+                    p = 0
+                else
+                    parts[i] = " " .. color .. info["name"] .. "|r(" .. dkp .. "dkp)"
+                end
+                p = p + 1
+            end
+            return "\n SR: " .. tconcat(parts) .. "|cff9FFFA0\n  --total (" .. num .. ") ppl SR--\n|r"
+        end
+    end
+    -- Fallback for stripped/cleaned plain-text punctuation variants
     local defDkp = DefaultDKP or 4
-    local num = 0; local p = 0; local itemname = ""; local NOW
-    for i = 1, getn(XyArray) do
+    local cleanIname = safeCleanString(Iname)
+    if cleanIname == "" then return nil end
+    local parts = {}
+    local num = 0; local p = 0
+    for i = 1, tgetn(XyArray) do
         local info = XyArray[i]
         local xy   = info["xy"] or ""
-        if string.find(xy, "|Hitem:") then
-            for item_name in string.gfind(xy, "|h%[(.-)%]|h") do
-                if item_name == Iname then
-                    num = num + 1
-                    local color = ClasstoColor(info["class"])
-                    local dkp = info["dkp"] or defDkp
-                    if p == 3 then
-                        itemname = itemname .. "\n " .. color .. info["name"] .. "|r(" .. dkp .. "dkp)"
-                        p = 0
-                    else
-                        itemname = itemname .. " " .. color .. info["name"] .. "|r(" .. dkp .. "dkp)"
-                    end
-                    p = p + 1; NOW = item_name
-                end
-            end
-        else
-            local cleanIname = safeCleanString(Iname)
-            for item_name in string.gfind(xy, "%[(.-)%]") do
+        if xy ~= "" and not strfind(xy, "|Hitem:", 1, true) then
+            for item_name in strgfind(xy, "%[(.-)%]") do
                 local cleanPlain = safeCleanString(item_name)
-                if cleanPlain ~= "" and (item_name == Iname or cleanPlain == cleanIname) then
+                if cleanPlain ~= "" and cleanPlain == cleanIname then
                     num = num + 1
                     local color = ClasstoColor(info["class"])
                     local dkp = info["dkp"] or defDkp
                     if p == 3 then
-                        itemname = itemname .. "\n " .. color .. info["name"] .. "|r(" .. dkp .. "dkp)"
+                        parts[num] = "\n " .. color .. info["name"] .. "|r(" .. dkp .. "dkp)"
                         p = 0
                     else
-                        itemname = itemname .. " " .. color .. info["name"] .. "|r(" .. dkp .. "dkp)"
+                        parts[num] = " " .. color .. info["name"] .. "|r(" .. dkp .. "dkp)"
                     end
-                    p = p + 1; NOW = Iname
+                    p = p + 1
                 end
             end
         end
     end
-    if itemname ~= "" and NOW then
-        return "\n SR: " .. itemname .. "|cff9FFFA0\n  --total (" .. num .. ") ppl SR--\n|r"
+    if num > 0 then
+        return "\n SR: " .. tconcat(parts) .. "|cff9FFFA0\n  --total (" .. num .. ") ppl SR--\n|r"
     end
     return nil
 end
