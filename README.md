@@ -2,7 +2,7 @@
 
 A Vanilla WoW (1.12) / Turtle WoW raid addon for running **Soft Reserve (SR) + DKP** loot sessions. Members submit `XY [itemlink]` in raid chat, the raid leader gets a live sortable list of who wants what and their current DKP, and everyone can hover an item to see who SR'd it — with real item tooltips and cross-locale English/Chinese support.
 
-Runs on strict Vanilla **Lua 5.0** (`## Interface: 11200`). No DLL dependencies are required; optional enhancements activate automatically when **ClassicAPI**, **UnitXP SP3**, or **WoWTranslate** is installed.
+Runs on strict Vanilla **Lua 5.0** (`## Interface: 11200`). No DLL dependencies are required; optional enhancements activate automatically when **ClassicAPI**, **UnitXP SP3**, **CNLocale**, **Nampower** / **SuperWoW** / **VanillaHelpers**, or **WoWTranslate** is installed.
 
 ---
 
@@ -12,11 +12,13 @@ All integrations are feature-detected at runtime and fall back cleanly to stock 
 
 | Mod / Addon | Feature | Vanilla-only behavior | With Mod / Addon |
 |---|---|---|---|
-| **[ClassicAPI](https://github.com/brues-code/ClassicAPI)** | Hover tooltips, inline icons & sync warmup | `GameTooltip:SetHyperlink(...)`, text-only item links, name-based tooltip lookup | `GameTooltip:SetItemByID(itemID)` + `C_Item.IsItemDataCachedByID` / `RequestLoadItemDataByID` + `ITEM_DATA_LOAD_RESULT` live refresh, inline `\|T<icon>:14:14\|t` icons (`C_Item.GetItemIconByID`), and exact `GameTooltip:GetItem()` `itemID` matching |
-| **[UnitXP SP3](https://codeberg.org/konaka/UnitXP_SP3)** | Taskbar flash notifications | No OS taskbar flash | Calls `UnitXP("notify", "taskbarIcon")` when the leader starts SR (`XY_START`) or when `RollMonitor` finishes |
+| **[ClassicAPI](https://github.com/brues-code/ClassicAPI)** | Hover tooltips, inline icons, sync warmup & read-only export | `GameTooltip:SetHyperlink(...)`, text-only item links, name-based tooltip lookup, editable export box | `GameTooltip:SetItemByID(itemID)` + `C_Item.IsItemDataCachedByID` / `RequestLoadItemDataByID` + `ITEM_DATA_LOAD_RESULT` live refresh, inline `\|T<icon>:14:14\|t` icons (`C_Item.GetItemIconByID`), exact `GameTooltip:GetItem()` `itemID` matching, and `EditBox:SetReadOnly(true)` on `XyExportEdit` |
+| **[UnitXP SP3](https://codeberg.org/konaka/UnitXP_SP3)** | Taskbar flash & chime notifications | No OS taskbar flash | Calls `UnitXP("notify", "taskbarIcon")` and `UnitXP("notify", "systemSound", "SystemAsterisk")` when the leader starts SR (`XY_START`) or when `RollMonitor` finishes |
+| **[CNLocale](https://github.com/paokkerkir/WoW-CNLocale)** | One-click clipboard copy (`Copy All` & Right-Click `Copy Name`) | Highlights text in `XyExportEdit` for manual `Ctrl+C` | Calls `UnitXP("CNLocale", "copy", text)` so English & Chinese names/items copy cleanly to Windows clipboard without `????` |
+| **[Nampower](https://github.com/brues-code/nampower)** / **SuperWoW** / **VanillaHelpers** | Save SR Export to disk (`Save File` button) | `Save File` button hidden; copy text from `XyExportEdit` | Writes `XyTracker_<timestamp>.txt` via `WriteCustomFile` (`CustomData/`), `ExportFile` (`imports/`), or `WriteFile` |
 | **[WoWTranslate](https://github.com/mycoursehqazsedc00-boop/WoWTranslate)** (Hub v3 fork) | `EN Items` translation | Shows raw client-locale item names | Calls `WoWTranslate_TranslateItemLinks` (`ItemEN`-first so `zhCN` clients still resolve EN names, plus `ItemZH` and `Glossary` abbreviations like `龙牙`/`奈泪`, including mixed link + text SRs) across the SR list, Roll Monitor, tooltips, `XyQuery`, and CSV export |
 
-No other client DLL mods (SuperWoW, Nampower, VanillaHelpers, WeirdUtils) are called by this addon.
+No other client DLL mods (WeirdUtils) are called by this addon.
 
 ---
 

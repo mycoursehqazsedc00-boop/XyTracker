@@ -688,7 +688,7 @@
             </Button>
             <ScrollFrame name="XyExportScrollFrame" inherits="UIPanelScrollFrameTemplate">
                 <Size>
-                    <AbsDimension x="460" y="660" />
+                    <AbsDimension x="460" y="632" />
                 </Size>
                 <Anchors>
                     <Anchor point="TOPLEFT" relativeTo="$parent" relativePoint="TOPLEFT">
@@ -700,7 +700,7 @@
                 <ScrollChild>
                     <EditBox name="XyExportEdit" multiLine="true" autoFocus="false">
                         <Size>
-                            <AbsDimension x="445" y="660" />
+                            <AbsDimension x="445" y="632" />
                         </Size>
                         <FontString inherits="GameFontNormal" />
                         <Scripts>
@@ -711,6 +711,43 @@
                     </EditBox>
                 </ScrollChild>
             </ScrollFrame>
+            <Button name="XyExportCopyButton" inherits="UIPanelButtonTemplate" text="Copy All">
+                <Size>
+                    <AbsDimension x="90" y="22" />
+                </Size>
+                <Anchors>
+                    <Anchor point="BOTTOMLEFT">
+                        <Offset>
+                            <AbsDimension x="14" y="12" />
+                        </Offset>
+                    </Anchor>
+                </Anchors>
+                <Scripts>
+                    <OnClick>
+                        local edit = getglobal("XyExportEdit");
+                        if edit then
+                            XyTracker_CopyToClipboard(edit:GetText(), "SR export");
+                        end
+                    </OnClick>
+                </Scripts>
+            </Button>
+            <Button name="XyExportSaveButton" inherits="UIPanelButtonTemplate" text="Save File">
+                <Size>
+                    <AbsDimension x="90" y="22" />
+                </Size>
+                <Anchors>
+                    <Anchor point="LEFT" relativeTo="XyExportCopyButton" relativePoint="RIGHT">
+                        <Offset>
+                            <AbsDimension x="8" y="0" />
+                        </Offset>
+                    </Anchor>
+                </Anchors>
+                <Scripts>
+                    <OnClick>
+                        XyTracker_SaveExportToFile();
+                    </OnClick>
+                </Scripts>
+            </Button>
         </Frames>
         <Scripts>
             <OnMouseDown>if arg1 == "LeftButton" then this:StartMoving(); end</OnMouseDown>

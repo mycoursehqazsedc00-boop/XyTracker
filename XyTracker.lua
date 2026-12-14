@@ -135,6 +135,45 @@ function XyTracker_NotifyTaskbar()
     end
 end
 
+function XyTracker_CopyToClipboard(text, label)
+    if not text or text == "" then return false end
+    local ok, res = pcall(UnitXP, "CNLocale", "copy", text)
+    if ok and res == "ok" then
+        DEFAULT_CHAT_FRAME:AddMessage("XyTracker: Copied " .. (label or "text") .. " to clipboard.")
+        return true
+    end
+    if XyExportEdit and XyExportFrame and XyExportFrame:IsVisible() then
+        XyExportEdit:SetFocus()
+        XyExportEdit:HighlightText()
+        DEFAULT_CHAT_FRAME:AddMessage("XyTracker: Text highlighted — press Ctrl+C to copy.")
+    else
+        DEFAULT_CHAT_FRAME:AddMessage("XyTracker: Clipboard copy requires CNLocale.dll.")
+    end
+    return false
+end
+
+function XyTracker_SaveExportToFile()
+    local edit = _getglobal("XyExportEdit")
+    local text = edit and edit:GetText() or ""
+    if text == "" then
+        DEFAULT_CHAT_FRAME:AddMessage("XyTracker: Nothing to save.")
+        return
+    end
+    local filename = "XyTracker_" .. date("%Y%m%d_%H%M%S") .. ".txt"
+    if type(WriteCustomFile) == "function" then
+        WriteCustomFile(filename, text)
+        DEFAULT_CHAT_FRAME:AddMessage("XyTracker: Saved to CustomData\\" .. filename)
+    elseif type(ExportFile) == "function" then
+        ExportFile(filename, text)
+        DEFAULT_CHAT_FRAME:AddMessage("XyTracker: Saved to imports\\" .. filename)
+    elseif type(WriteFile) == "function" then
+        WriteFile(filename, "w", text)
+        DEFAULT_CHAT_FRAME:AddMessage("XyTracker: Saved " .. filename)
+    else
+        DEFAULT_CHAT_FRAME:AddMessage("XyTracker: File export requires Nampower, SuperWoW, or VanillaHelpers.")
+    end
+end
+
 function XyButton_UpdatePosition()
     if XyButtonFrame then
         local angle = (XyTrackerOptions and XyTrackerOptions.minimapAngle) or 200
@@ -1847,9 +1886,23 @@ function XyTracker_OnExportButtonClick()
     end
     local csvText = (tgetn(csvLines) > 0) and (tconcat(csvLines, "\n") .. "\n") or ""
 
-    _getglobal("XyExportEdit"):SetText(csvText)
+    local edit = _getglobal("XyExportEdit")
+    if edit then
+        if edit.SetReadOnly then
+            edit:SetReadOnly(true)
+        end
+        edit:SetText(csvText)
+    end
     if XyExportScrollFrame and XyExportScrollFrame.UpdateScrollChildRect then
         XyExportScrollFrame:UpdateScrollChildRect()
+    end
+    local saveBtn = _getglobal("XyExportSaveButton")
+    if saveBtn then
+        if type(WriteCustomFile) == "function" or type(ExportFile) == "function" or type(WriteFile) == "function" then
+            saveBtn:Show()
+        else
+            saveBtn:Hide()
+        end
     end
     _getglobal("XyExportFrame"):Show()
 end
@@ -2023,6 +2076,11 @@ local function XyTracker_InitRowMenu()
         text = "Query SR to Raid",
         notCheckable = 1,
         func = function() XyQuery(member) end
+    })
+    UIDropDownMenu_AddButton({
+        text = "Copy Name",
+        notCheckable = 1,
+        func = function() XyTracker_CopyToClipboard(member, member) end
     })
     UIDropDownMenu_AddButton({
         text = "Whisper Remind SR",
