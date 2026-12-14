@@ -1938,9 +1938,35 @@ end
 -- items the client hasn't seen yet; without ClassicAPI this degrades to
 -- the plain vanilla GameTooltip:SetHyperlink path, so it still works on a
 -- client running none of the referenced mods.
+-- Optional AtlasLoot v4.2+ O(1) drop-source lookup (returns boss/raid/profession string or nil)
+local function GetAtlasLootSource(itemID)
+    if not itemID then return nil end
+    if type(AtlasLoot) == "table" and type(AtlasLoot.TooltipStringsItem) == "table" then
+        local src = AtlasLoot.TooltipStringsItem[itemID]
+        if type(src) == "string" and src ~= "" then
+            return src
+        end
+    end
+    return nil
+end
+
+local function TooltipAlreadyContainsText(tt, needle)
+    if not tt or not needle or needle == "" then return false end
+    local n = tt:NumLines() or 0
+    local startLine = n > 6 and (n - 5) or 1
+    for i = startLine, n do
+        local fs = _getglobal("GameTooltipTextLeft" .. i)
+        local txt = fs and fs:GetText()
+        if txt and strfind(txt, needle, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
 function XyTracker_RowOnEnter(self)
     local id     = self:GetID()
-    local xyText = getglobal("XyFrameListButton" .. id .. "Xy")
+    local xyText = _getglobal("XyFrameListButton" .. id .. "Xy")
     local xy     = xyText and xyText:GetText()
     if not xy or xy == "" or xy == "---NOSR---" then return end
 
@@ -1948,11 +1974,11 @@ function XyTracker_RowOnEnter(self)
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
 
     local shownFirst = false
-    for hyperlink, itemName in string.gfind(xy, "|H(item:[%-%d:]+)|h%[(.-)%]|h") do
+    for hyperlink, itemName in strgfind(xy, "|H(item:[%-%d:]+)|h%[(.-)%]|h") do
+        local _, _, itemIDStr = strfind(hyperlink, "^item:(%d+)")
+        local itemID = _tonumber(itemIDStr)
+        local src = GetAtlasLootSource(itemID)
         if not shownFirst then
-            local _, _, itemID = string.find(hyperlink, "^item:(%d+)")
-            itemID = tonumber(itemID)
-
             if itemID and C_Item and C_Item.IsItemDataCachedByID and not C_Item.IsItemDataCachedByID(itemID) then
                 C_Item.RequestLoadItemDataByID(itemID)  -- warms the cache for next hover; this pass may still show name-only
             end
@@ -1962,11 +1988,18 @@ function XyTracker_RowOnEnter(self)
             else
                 GameTooltip:SetHyperlink(hyperlink)
             end
+            if src and not TooltipAlreadyContainsText(GameTooltip, src) then
+                GameTooltip:AddLine("Drop: " .. src, 0.6, 0.85, 1.0)
+            end
             shownFirst = true
         else
             -- Tooltip can only show full stats for one item; list any
-            -- additional SR'd items by name underneath it.
-            GameTooltip:AddLine(itemName, 1, 1, 1)
+            -- additional SR'd items by name underneath it (with AtlasLoot boss source if available).
+            if src then
+                GameTooltip:AddLine(itemName .. " |cff99ccff(" .. src .. ")|r", 1, 1, 1)
+            else
+                GameTooltip:AddLine(itemName, 1, 1, 1)
+            end
         end
     end
 
