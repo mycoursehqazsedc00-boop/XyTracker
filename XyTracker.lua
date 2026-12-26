@@ -454,7 +454,7 @@ function XyTracker_TranslateXyString(xy)
                         RollMonitor_UpdateList()
                     end
                 end
-            end, "LOW")
+            end, "LOW", "XyTracker", "en")
 
             if syncText and syncText ~= "" then
                 local finalText = wrapBrackets and ("[" .. syncText .. "]") or syncText
