@@ -193,11 +193,7 @@
                     <OnClick>
                         local id = this:GetParent():GetID()
                         local member = getglobal("XyFrameListButton"..id.."Name"):GetText()
-                        -- 获取当前分数并增加
-                        local current = tonumber(getglobal("XyFrameListButton"..id.."DKP"):GetText()) or 0
-                        XyAddDkp(member, 1)  -- 确保这个函数会更新存储的数据
-                        getglobal("XyFrameListButton"..id.."DKP"):SetText(current + 1)
-
+                        XyAddDkp(member, 1)
                     </OnClick>
                 </Scripts>
                 <NormalTexture file="Interface\Buttons\UI-PlusButton-Up"/>
@@ -219,11 +215,7 @@
                     <OnClick>
                         local id = this:GetParent():GetID()
                         local member = getglobal("XyFrameListButton"..id.."Name"):GetText()
-                        -- 获取当前分数并减少
-                        local current = tonumber(getglobal("XyFrameListButton"..id.."DKP"):GetText()) or 0
-                        XyMinusDkp(member, 1)  -- 确保这个函数会更新存储的数据
-                        getglobal("XyFrameListButton"..id.."DKP"):SetText(current - 1)
-
+                        XyMinusDkp(member, 1)
                     </OnClick>
                 </Scripts>
                 <NormalTexture file="Interface\Buttons\UI-MinusButton-Up"/>
@@ -1056,6 +1048,32 @@
                         printDefaultDKP()
                         allDKPFrame:Show();
                     </OnClick>
+                </Scripts>
+            </Button>
+            <Button name="$parentMaxSrButton" inherits="UIPanelButtonTemplate" text="Max SR: 4">
+                <Anchors>
+                    <Anchor point="TOPLEFT">
+                        <Offset>
+                            <AbsDimension x="10" y="-27"/>
+                        </Offset>
+                    </Anchor>
+                </Anchors>
+                <Size>
+                    <AbsDimension x="78" y="16"/>
+                </Size>
+                <Scripts>
+                    <OnClick>
+                        XyTracker_CycleMaxSr();
+                    </OnClick>
+                    <OnEnter>
+                        GameTooltip_SetDefaultAnchor(GameTooltip, UIParent);
+                        GameTooltip:SetText("Max SR per Player");
+                        GameTooltip:AddLine("Click to cycle 1 / 2 / 3 / 4", 1, 1, 1);
+                        GameTooltip:Show();
+                    </OnEnter>
+                    <OnLeave>
+                        GameTooltip:Hide();
+                    </OnLeave>
                 </Scripts>
             </Button>
 

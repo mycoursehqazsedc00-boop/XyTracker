@@ -24,13 +24,14 @@ No other client DLL mods (WeirdUtils) are called by this addon.
 
 ## Features
 
-- **Admin `XY [itemlink]` parsing & member sync-only:** Active SR manager (`IsLeader`) parses case-insensitive `XY ` submissions (with link-color quality fallback and plain-text `[Item]` fallback); non-admin members stay synced via `XY_SYNC`.
+- **Admin `XY` / `SR [itemlink]` parsing, `Max SR` cap & member sync-only:** Active SR manager (`IsLeader`) parses case-insensitive `XY ` or `SR ` submissions (with link-color quality fallback and plain-text `[Item]` fallback), enforces the configurable `Max SR: 1–4` per-player limit, and sends a private Whisper confirmation; non-admin members stay synced via `XY_SYNC` (verified against Raid Leader/Officer `rank >= 1`).
+- **Private Whisper Lookup:** Whispering `cxxy`, `sr`, or `?sr` to the leader replies privately via `WHISPER` instead of spamming `/raid`.
 - **Auto-scan boss loot (`LOOT_OPENED`):** Automatically announces who SR'd qualifying boss/chest loot items (3s debounce).
 - **Cross-locale EN/CN Raid Support:** `itemID`-first SR completion (`MarkItemAsCompleted`), duplicate-SR alerts, `CheckItemAndAnnounceWish`, and `XYLISTbyPlayer`, plus both `enUS` and `zhCN` `CHAT_MSG_LOOT` and `/roll` parsing.
-- **Class-colored SR list & Right-Click row menu:** Quick menu for `Query SR to Raid`, `Whisper Remind SR`, `+1/-1 DKP`, and `Clear SR`.
+- **Class-colored SR list & Right-Click row menu:** Quick menu for `Query SR to Raid`, `Copy Name`, `Whisper Remind SR`, `+1/-1 DKP`, and `Clear SR`.
 - **DKP tracking & Auto-Deduct:** Per-member DKP, configurable `Init DKP`, bid tracking (`1`–`4` in raid chat), and automatic loot DKP deduction.
 - **Hoverable `O(1)` SR tooltips:** Hovering items in loot, AtlasLoot, or chat links shows everyone who SR'd that `itemID` and their DKP.
-- **Roll Monitor:** Tracks `/roll 1-100` (enUS & zhCN) with `1Hz` title countdown, scrollable list, and winner announcement.
+- **Roll Monitor (`[SR]` Priority):** Tracks `/roll 1-100` (enUS & zhCN) with `1Hz` title countdown, highlights matching SR rollers with `|cff00ff00[SR]|r` and sorts them above open-roll contenders, and announces `[SR Winner]` or `[Open Roll Winner]`.
 - **Wish broadcast, scrollable CSV export & multiline Raid Declaration:** Broadcast sorted SRs to raid chat, export via `XyExportScrollFrame`, and announce multiline raid rules to Raid Warning.
 - **Movable Minimap button:** Left-click to toggle; Right-drag to reposition (`XyTrackerOptions.minimapAngle`).
 

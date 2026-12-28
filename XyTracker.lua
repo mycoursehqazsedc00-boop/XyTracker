@@ -289,6 +289,18 @@ function XyTracker_OnAnnounceDeclarationButtonClick()
     end
 end
 
+local curItemId = nil
+
+local function XyTracker_IsPlayerSRForCurrentRoll(playerName)
+    if not curItemId or not playerName or playerName == "" then return false end
+    XyTracker_EnsureIndex()
+    local info = xyByPlayer[playerName]
+    if not info or not info["xy"] or info["xy"] == "" or info["xy"] == "---NOSR---" then
+        return false
+    end
+    return strfind(info["xy"], "|Hitem:" .. curItemId .. ":", 1, true) ~= nil
+end
+
 -- Roll monitor feature
 function RollStart()
     rollData    = {}
@@ -310,7 +322,15 @@ function RollEnd()
         titleFrame:SetText("Roll Monitor: " .. itemLabel)
     end
     if rollData and getn(rollData) > 0 then
-        SendChatMessage(itemLabel .. " Winner: " .. rollData[1]["name"] .. " rolled [" .. rollData[1]["roll"] .. "]", "RAID", nil, nil)
+        for i = 1, getn(rollData) do
+            rollData[i]._hasSR = XyTracker_IsPlayerSRForCurrentRoll(rollData[i]["name"])
+        end
+        if getn(rollData) > 1 then
+            table.sort(rollData, Xy_CompareRolls)
+        end
+        local winner = rollData[1]
+        local tag = winner._hasSR and "[SR Winner]" or "[Open Roll Winner]"
+        SendChatMessage(itemLabel .. " " .. tag .. " " .. winner["name"] .. " rolled [" .. winner["roll"] .. "]", "RAID", nil, nil)
     else
         SendChatMessage(itemLabel .. " No one rolled.", "RAID", nil, nil)
     end
@@ -632,6 +652,7 @@ local function XyTracker_InitDefaults()
     if XyTrackerOptions.autoMinDkp == nil then XyTrackerOptions.autoMinDkp = false end
     if XyTrackerOptions.autoClearOnLeave == nil then XyTrackerOptions.autoClearOnLeave = true end
     if XyTrackerOptions.translateItems == nil then XyTrackerOptions.translateItems = false end
+    if XyTrackerOptions.maxSr == nil then XyTrackerOptions.maxSr = 4 end
 
     if XyArray == nil then XyArray = {} end
     if DefaultDKP == nil then DefaultDKP = 4 end
@@ -773,10 +794,39 @@ function xytShowDKP()
 end
 
 function xytRoll()
+    local slot = LootFrame and LootFrame.selectedSlot
+    local slotLink = slot and GetLootSlotLink(slot)
+    local _, _, idStr = slotLink and strfind(slotLink, "|Hitem:(%d+):")
+    curItemId = idStr
     curItem = ITEM_QUALITY_COLORS[LootFrame.selectedQuality].hex .. LootFrame.selectedItemName .. FONT_COLOR_CODE_CLOSE;
     getglobal("RollMonitorFrameTitle"):SetText("Roll Monitor: " .. curItem);
     getglobal("xytRollTime"):SetText(XyTrackerOptions.rollTime);
     getglobal("RollMonitorFrame"):Show();
+end
+
+local function XyTracker_RemovePopupItem(menu, value)
+    if not menu then return end
+    for i = tgetn(menu), 1, -1 do
+        if menu[i] == value then
+            table.remove(menu, i)
+        end
+    end
+end
+
+function XyTracker_UpdatePopupMenus()
+    local menus = { UnitPopupMenus["PARTY"], UnitPopupMenus["RAID"] }
+    for i = 1, tgetn(menus) do
+        local m = menus[i]
+        if m then
+            if IsLeader then
+                if not contain("ADD_DKP", m)   then tinsert(m, "ADD_DKP")   end
+                if not contain("Minus_DKP", m) then tinsert(m, "Minus_DKP") end
+            else
+                XyTracker_RemovePopupItem(m, "ADD_DKP")
+                XyTracker_RemovePopupItem(m, "Minus_DKP")
+            end
+        end
+    end
 end
 
 -- Replacement unit popup click handler
@@ -786,14 +836,14 @@ function ple_unitpopup1()
     local name   = dropdownFrame.name;
 
     if     button == "GET_XY"    then XyQuery(name);
-    elseif button == "ADD_DKP_1" then XyAddDkp(name, 1);
-    elseif button == "ADD_DKP_2" then XyAddDkp(name, 2);
-    elseif button == "ADD_DKP_3" then XyAddDkp(name, 3);
-    elseif button == "ADD_DKP_4" then XyAddDkp(name, 4);
-    elseif button == "MINUS_DKP_1" then XyMinusDkp(name, 1);
-    elseif button == "MINUS_DKP_2" then XyMinusDkp(name, 2);
-    elseif button == "MINUS_DKP_3" then XyMinusDkp(name, 3);
-    elseif button == "MINUS_DKP_4" then XyMinusDkp(name, 4);
+    elseif button == "ADD_DKP_1" then if IsLeader then XyAddDkp(name, 1) end
+    elseif button == "ADD_DKP_2" then if IsLeader then XyAddDkp(name, 2) end
+    elseif button == "ADD_DKP_3" then if IsLeader then XyAddDkp(name, 3) end
+    elseif button == "ADD_DKP_4" then if IsLeader then XyAddDkp(name, 4) end
+    elseif button == "MINUS_DKP_1" then if IsLeader then XyMinusDkp(name, 1) end
+    elseif button == "MINUS_DKP_2" then if IsLeader then XyMinusDkp(name, 2) end
+    elseif button == "MINUS_DKP_3" then if IsLeader then XyMinusDkp(name, 3) end
+    elseif button == "MINUS_DKP_4" then if IsLeader then XyMinusDkp(name, 4) end
     else return ori_unitpopup1();
     end
 
@@ -831,6 +881,11 @@ end
 function RollMonitor_UpdateList()
     local numRolls = rollData and getn(rollData) or 0
     FauxScrollFrame_Update(RollListScrollFrame, numRolls, 10, 25);
+    if numRolls > 0 then
+        for i = 1, numRolls do
+            rollData[i]._hasSR = XyTracker_IsPlayerSRForCurrentRoll(rollData[i]["name"])
+        end
+    end
     if numRolls > 1 then
         table.sort(rollData, Xy_CompareRolls);
     end
@@ -841,17 +896,30 @@ function RollMonitor_UpdateList()
             getglobal("RollFrameListButton" .. i):Hide();
         else
             local v = rollData[k]
-            getglobal("RollFrameListButton" .. i .. "Name"):SetText(v["name"]);
+            local nameFS = getglobal("RollFrameListButton" .. i .. "Name")
+            local rollFS = getglobal("RollFrameListButton" .. i .. "Roll")
+            if v._hasSR then
+                nameFS:SetText("|cff00ff00[SR]|r " .. v["name"])
+                nameFS:SetTextColor(0.2, 1.0, 0.2)
+                rollFS:SetTextColor(0.2, 1.0, 0.2)
+            else
+                nameFS:SetText(v["name"])
+                nameFS:SetTextColor(1.0, 0.82, 0.0)
+                rollFS:SetTextColor(1.0, 1.0, 1.0)
+            end
             getglobal("RollFrameListButton" .. i .. "Class"):SetText(ClassDisplayName(v["class"]));
             getglobal("RollFrameListButton" .. i .. "Xy"):SetText(XyTracker_FormatDisplayXy(v["xy"]));
             getglobal("RollFrameListButton" .. i .. "DKP"):SetText(v["dkp"]);
-            getglobal("RollFrameListButton" .. i .. "Roll"):SetText(v["roll"]);
+            rollFS:SetText(v["roll"]);
             getglobal("RollFrameListButton" .. i):Show();
         end
     end
 end
 
 function Xy_CompareRolls(a1, a2)
+    if (a1._hasSR and true or false) ~= (a2._hasSR and true or false) then
+        return a1._hasSR and true or false
+    end
     return (tonumber(a1["roll"]) or 0) > (tonumber(a2["roll"]) or 0);
 end
 
@@ -964,9 +1032,13 @@ function XyTracker_UpdateList()
             local rw = rows[i]
             local k = offset + i
             if k > displayCount then
-                if rw.btn then rw.btn:Hide() end
+                if rw.btn then
+                    rw.btn.rawXy = nil
+                    rw.btn:Hide()
+                end
             else
                 local v = displayArray[k]
+                rw.btn.rawXy = v["xy"]
                 rw.nameFS:SetText(v["name"])
                 rw.classFS:SetText(ClassDisplayName(v["class"]))
                 local rgb = v["class"] and CLASS_RGB[strupper(v["class"])]
@@ -1042,6 +1114,30 @@ function XyTracker_OnSlashCommand(msg)
     else XyTracker_ShowXyWindow() end
 end
 
+function XyTracker_UpdateMaxSrButton()
+    local btn = _getglobal("XyTrackerFrameMaxSrButton")
+    if btn then
+        local maxSr = _tonumber(XyTrackerOptions and XyTrackerOptions.maxSr) or 4
+        btn:SetText("Max SR: " .. maxSr)
+        if IsLeader then
+            btn:Show()
+        else
+            btn:Hide()
+        end
+    end
+end
+
+function XyTracker_CycleMaxSr()
+    if not IsLeader then return end
+    if not XyTrackerOptions then XyTrackerOptions = {} end
+    local cur = _tonumber(XyTrackerOptions.maxSr) or 4
+    cur = cur + 1
+    if cur > 4 then cur = 1 end
+    XyTrackerOptions.maxSr = cur
+    XyTracker_UpdateMaxSrButton()
+    DEFAULT_CHAT_FRAME:AddMessage("XyTracker: Max SR per player set to " .. cur .. ".")
+end
+
 function XyTracker_ShowXyWindow()
     if DefaultDKP == nil then DefaultDKP = 4 end
     if not XyTrackerOptions then XyTrackerOptions = {} end
@@ -1068,6 +1164,7 @@ function XyTracker_ShowXyWindow()
         getglobal("XyTrackerFrameDeclarationButton"):Hide()
         getglobal("XyTrackerFrameAnnounceDeclarationButton"):Hide()
     end
+    XyTracker_UpdateMaxSrButton()
 
     XyTracker_UpdateLeaderText()
     ShowUIPanel(XyTrackerFrame)
@@ -1086,7 +1183,10 @@ end
 function CheckItemAndAnnounceWish(msg, sender)
     if not XyTrackerOptions or not XyTrackerOptions.AutoAnnounce then return end
     if not msg or string.find(msg, "%*%*") then return end
-    if string.find(msg, "^%s*[xX][yY]%s+") or string.find(msg, "^%s*[xX][yY]|") then return end
+    if string.find(msg, "^%s*[xX][yY]%s+") or string.find(msg, "^%s*[xX][yY]|")
+       or string.find(msg, "^%s*[sS][rR]%s+") or string.find(msg, "^%s*[sS][rR]|") then
+        return
+    end
 	if not IsLeader then return end
 
     for itemLink in string.gfind(msg, "|Hitem:.-|h.-|h") do
@@ -1201,6 +1301,36 @@ function XyTracker_OnEvent(event)
         if WasInRaid then
             SendAddonMessage("XY_SYNC_NEW", "", "RAID")
         end
+        if type(WoWTranslate_RegisterCallback) == "function" then
+            WoWTranslate_RegisterCallback("ON_TRANSLATED", function(rawText, translated, targetLang)
+                if not rawText or rawText == "" or not translated or translated == "" then return end
+                local activeTarget = (WoWTranslateDB and WoWTranslateDB.incomingToLang) or "en"
+                if targetLang and targetLang ~= activeTarget then return end
+                local invalidated = false
+                if xyTextTransCache[rawText] ~= nil then
+                    xyTextTransCache[rawText] = nil
+                    if xyTextTransCount > 0 then xyTextTransCount = xyTextTransCount - 1 end
+                    invalidated = true
+                end
+                if xyTextTransCount > 0 then
+                    for k in pairs(xyTextTransCache) do
+                        if strfind(k, rawText, 1, true) then
+                            xyTextTransCache[k] = nil
+                            if xyTextTransCount > 0 then xyTextTransCount = xyTextTransCount - 1 end
+                            invalidated = true
+                        end
+                    end
+                end
+                if invalidated then
+                    XyTracker_MarkItemIdDirty()
+                    XyTracker_ScheduleListUpdate()
+                    if RollMonitorFrame and RollMonitorFrame:IsVisible() then
+                        RollMonitor_UpdateList()
+                    end
+                end
+            end)
+        end
+        XyTracker_UpdatePopupMenus()
         return
     end
 
@@ -1351,17 +1481,22 @@ function XyTracker_OnEvent(event)
         CheckItemAndAnnounceWish(arg1, arg2)
     end
 
-    -- Whisper "cxxy" to look up your SR
-    if event == "CHAT_MSG_WHISPER" and arg1 == "cxxy" then
-        XyQuery(arg2)
+    -- Whisper "cxxy", "sr", or "?sr" to look up your SR privately via Whisper
+    if event == "CHAT_MSG_WHISPER" and IsLeader then
+        local wcmd = strlower(strgsub(arg1 or "", "^%s*(.-)%s*$", "%1"))
+        if wcmd == "cxxy" or wcmd == "sr" or wcmd == "?sr" then
+            XyQuery(arg2, nil, "WHISPER")
+        end
     end
 
-    -- SR started by leader: disable leader controls on members
+    -- SR started by leader/officer: verify sender rank >= 1 (works on cross-faction raids)
     if event == "CHAT_MSG_ADDON" and arg1 == "XY_START" and not IsLeader then
-        DisableLeaderOperation()
-        LeaderName = arg4
-        XyTracker_UpdateLeaderText()
-        XyTracker_NotifyTaskbar()
+        if XyTracker_IsRaidOfficer(arg4) then
+            DisableLeaderOperation()
+            LeaderName = arg4
+            XyTracker_UpdateLeaderText()
+            XyTracker_NotifyTaskbar()
+        end
     end
 
     -- Member requests sync: leader sends data (4s cooldown prevents 40-man join storms)
@@ -1369,9 +1504,11 @@ function XyTracker_OnEvent(event)
         syncXy(false)
     end
 
-    -- Receive sync data from leader
+    -- Receive sync data from leader/officer (rank >= 1)
     if event == "CHAT_MSG_ADDON" and arg1 == "XY_SYNC" and not IsLeader then
-        receiveXySync(arg2, arg4)
+        if XyTracker_IsRaidOfficer(arg4) then
+            receiveXySync(arg2, arg4)
+        end
     end
 
     -- Primary, locale-independent join/leave + refresh handling. Fires on
@@ -1440,19 +1577,44 @@ local LINK_COLOR_QUALITY = {
     ["ffff8000"] = 5,
 }
 
--- Parse raid messages and update SR data (admin/leader only, requires XY prefix)
+-- Verify sender is Raid Leader or Raid Assistant (rank >= 1; cross-faction safe)
+function XyTracker_IsRaidOfficer(senderName)
+    if not senderName or senderName == "" then return false end
+    local totalMembers = GetNumRaidMembers()
+    if not totalMembers or totalMembers <= 0 then return false end
+    for i = 1, totalMembers do
+        local name, rank = _GetRaidRosterInfo(i)
+        if name == senderName then
+            return (rank and rank >= 1) and true or false
+        end
+    end
+    return false
+end
+
+-- Parse raid messages and update SR data (admin/leader only, requires XY or SR prefix)
 function XyTracker_OnSystemMessage()
     if not IsLeader or not XyInProgress then return end
     if not arg1 then return end
 
     local _, xyEnd = string.find(arg1, "^%s*[xX][yY]%s+")
     if not xyEnd then
+        _, xyEnd = string.find(arg1, "^%s*[sS][rR]%s+")
+    end
+    if not xyEnd then
         local _, xyPipeEnd = string.find(arg1, "^%s*[xX][yY]|")
+        if not xyPipeEnd then
+            _, xyPipeEnd = string.find(arg1, "^%s*[sS][rR]|")
+        end
         if not xyPipeEnd then return end
         xyEnd = xyPipeEnd - 1
     end
 
+    local maxSr = _tonumber(XyTrackerOptions and XyTrackerOptions.maxSr) or 4
+    if maxSr < 1 then maxSr = 1 elseif maxSr > 4 then maxSr = 4 end
+
     local links = ""
+    local count = 0
+    local truncated = false
     if string.find(arg1, "|Hitem:") then
         for link in string.gfind(arg1, "|c%x+|Hitem:.-|h%[.-%]|h|r") do
             local _, _, itemID = string.find(link, "|Hitem:(%d+):")
@@ -1462,11 +1624,17 @@ function XyTracker_OnSystemMessage()
                 itemQuality = hex and LINK_COLOR_QUALITY[string.lower(hex)] or nil
             end
             if itemQuality and itemQuality >= 3 then
-                links = links .. link
+                if count < maxSr then
+                    links = links .. link
+                    count = count + 1
+                else
+                    truncated = true
+                    break
+                end
             end
         end
     else
-        -- Plain-text fallback: e.g. "XY myItem" or "XY [myItem]"
+        -- Plain-text fallback: e.g. "XY myItem" or "SR [myItem]"
         local rawText = string.sub(arg1, xyEnd + 1)
         rawText = string.gsub(rawText, "^%s*(.-)%s*$", "%1")
         if rawText ~= "" then
@@ -1481,6 +1649,9 @@ function XyTracker_OnSystemMessage()
         XyTracker_OnXy(arg2, links)
         XyTracker_ScheduleListUpdate()
         syncXyPlayer(getXyInfo(arg2))
+        if truncated and arg2 and arg2 ~= "" then
+            SendChatMessage("Max SR is " .. maxSr .. ". Only your first " .. maxSr .. " item(s) were recorded.", "WHISPER", nil, arg2)
+        end
     end
 end
 
@@ -1631,6 +1802,8 @@ end
 function DisableLeaderOperation()
     -- Must be kept: prevents members who were leaders before joining from retaining access
     XyInProgress = false
+    XyTracker_UpdatePopupMenus()
+    XyTracker_UpdateMaxSrButton()
     getglobal("XyTrackerFrameStartButton"):Hide();
     getglobal("XyTrackerFrameStopButton"):Hide();
     getglobal("XyTrackerFrameResetButton"):Hide();
@@ -1643,6 +1816,8 @@ end
 
 function EnableLeaderOperation()
     XyInProgress = false
+    XyTracker_UpdatePopupMenus()
+    XyTracker_UpdateMaxSrButton()
     getglobal("XyTrackerFrameStartButton"):Show();
     getglobal("XyTrackerFrameStopButton"):Hide();
     getglobal("XyTrackerFrameResetButton"):Show();
@@ -1654,21 +1829,25 @@ function EnableLeaderOperation()
     getglobal("XyTrackerFrameAnnounceDeclarationButton"):Show();
 end
 
-function XyQuery(player, dkpnumber)
+function XyQuery(player, dkpnumber, channel)
     XyTracker_EnsureIndex()
     local info = xyByPlayer[player]
     if info then
         local xy         = XyTracker_TranslateXyString(info["xy"] or "")
         local currentDKP = info["dkp"]
+        local chatType   = (channel == "WHISPER") and "WHISPER" or "RAID"
+        local target     = (chatType == "WHISPER") and player or nil
         if dkpnumber and dkpnumber ~= 0 then
             if dkpnumber > 0 then
-                SendChatMessage(player .. " +[" .. dkpnumber .. "]dkp, remaining: [" .. currentDKP .. "]", "RAID", this.language, nil)
+                SendChatMessage(player .. " +[" .. dkpnumber .. "]dkp, remaining: [" .. currentDKP .. "]", chatType, nil, target)
             else
-                SendChatMessage(player .. " -[" .. (0 - dkpnumber) .. "]dkp, remaining: [" .. currentDKP .. "]", "RAID", this.language, nil)
+                SendChatMessage(player .. " -[" .. (0 - dkpnumber) .. "]dkp, remaining: [" .. currentDKP .. "]", chatType, nil, target)
             end
         else
-            SendChatMessage(player .. " SR: [" .. xy .. "], remaining dkp: [" .. currentDKP .. "]", "RAID", this.language, nil)
+            SendChatMessage(player .. " SR: [" .. xy .. "], remaining dkp: [" .. currentDKP .. "]", chatType, nil, target)
         end
+    elseif channel == "WHISPER" and player and player ~= "" then
+        SendChatMessage("No SR record found for " .. player .. ".", "WHISPER", nil, player)
     end
 end
 
@@ -1678,7 +1857,12 @@ function XyTracker_OnXy(name, Xy)
     info["xy"] = Xy
     XyTracker_MarkIndexDirty()
 
-    if IsLeader then XyTracker_ShowXyWindow() end
+    if IsLeader then
+        XyTracker_ShowXyWindow()
+        if XyInProgress and name and name ~= "" and name ~= UnitName("player") then
+            SendChatMessage("SR recorded: " .. XyTracker_TranslateXyString(Xy), "WHISPER", nil, name)
+        end
+    end
 
     -- Alert if multiple players SR the same item (O(1) itemID-first index, cross-locale safe)
     if XyTrackerOptions and XyTrackerOptions.AutoAnnounce and Xy then
@@ -1699,6 +1883,7 @@ function XyTracker_OnStartButtonClick()
     if GetNumRaidMembers() > 1 then
         IsLeader   = true
         LeaderName = UnitName("player")
+        XyTracker_UpdatePopupMenus()
         XyTracker_UpdateLeaderText()
         SendChatMessage("Welcome to the raid! Type XY [itemlink] in raid chat to submit your SR", "RAID", nil, nil);
         XyInProgress = true
@@ -1918,6 +2103,7 @@ function Xy_Date()
 end
 
 function XyAddDkp(player, score)
+    if not IsLeader then return end
     if not player or not score then return end
     local info = getXyInfo(player)
     if info then
@@ -1927,6 +2113,7 @@ function XyAddDkp(player, score)
 end
 
 function XyMinusDkp(player, score)
+    if not IsLeader then return end
     if not player or not score then return end
     local info = getXyInfo(player)
     if info then
@@ -2020,7 +2207,7 @@ end
 function XyTracker_RowOnEnter(self)
     local id     = self:GetID()
     local xyText = _getglobal("XyFrameListButton" .. id .. "Xy")
-    local xy     = xyText and xyText:GetText()
+    local xy     = self.rawXy or (xyText and xyText:GetText())
     if not xy or xy == "" or xy == "---NOSR---" then return end
 
     XyTracker_HoveredRow = self
