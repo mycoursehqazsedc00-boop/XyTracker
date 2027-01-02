@@ -443,7 +443,7 @@
         </Scripts>
     </Frame>
     <!-- All players DKP popup -->
-    <Frame name="allDKPFrame" parent="XyTrackerFrame" hidden="true" toplevel="false" frameStrata="DIALOG" frameLevel="10" enableMouse="true" movable="true">
+    <Frame name="allDKPFrame" parent="UIParent" hidden="true" toplevel="false" frameStrata="DIALOG" frameLevel="10" enableMouse="true" movable="true">
         <Size>
             <AbsDimension x="200" y="150"/>
         </Size>
